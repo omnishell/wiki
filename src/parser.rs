@@ -103,11 +103,23 @@ pub fn parse_inline_markdown(ctx: &WikiContext, input: &str, allow_underscore_st
                 if !math_code.is_empty() {
                     let span = get_or_render_latex(ctx, math_code, true)
                         .unwrap_or_else(|| format!("${}$", math_code));
+                    let after = &rest[i2 + 1..];
+                    let punct_len = after
+                        .find(|c: char| !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')'))
+                        .unwrap_or(after.len());
+                    let (punct, after) = after.split_at(punct_len);
                     let idx = masked.len();
-                    masked.push(span);
+                    if punct.is_empty() {
+                        masked.push(span);
+                    } else {
+                        masked.push(format!(
+                            "<span style=\"white-space: nowrap;\">{}{}</span>",
+                            span, punct
+                        ));
+                    }
                     tmp.push_str(prefix);
                     tmp.push_str(&format!("MASK{}", idx));
-                    rem = &rest[i2 + 1..];
+                    rem = after;
                     continue;
                 }
             }
@@ -2143,4 +2155,87 @@ pub fn counting_blocks(ctx: &WikiContext, current_file: &Path, b_type: &str, arg
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Config, OmniEnv};
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+
+    const MATH: &str = "<span class=\"latex-inline\">A</span>";
+
+    fn context_with_cached_math() -> WikiContext {
+        let mut latex = HashMap::new();
+        latex.insert("inline:A".to_string(), MATH.to_string());
+        WikiContext {
+            cfg: Config {
+                wiki_name: String::new(),
+                wiki_env: String::new(),
+                wiki_dir: PathBuf::new(),
+                source_dir: PathBuf::new(),
+                build_dir: PathBuf::new(),
+                template_dir: PathBuf::new(),
+                static_dir: PathBuf::new(),
+                assets_dir: PathBuf::new(),
+                cache_dir: PathBuf::new(),
+                domain: String::new(),
+                target_page: String::new(),
+                jobs: 1,
+                force_rebuild: false,
+                build_year: String::new(),
+                build_now: String::new(),
+                build_date_iso: String::new(),
+            },
+            omni: OmniEnv::default(),
+            pages: Vec::new(),
+            global_pages: Vec::new(),
+            nested_pages: Vec::new(),
+            sorted_pages_leaf_first: Vec::new(),
+            page_meta: HashMap::new(),
+            dir_weights: HashMap::new(),
+            is_dir_page: HashSet::new(),
+            dir_best_page: HashMap::new(),
+            refs: HashMap::new(),
+            latex_cache: RwLock::new(latex),
+            layout_cache: HashMap::new(),
+            wiki_menu_html: String::new(),
+            wiki_featured_html: String::new(),
+            search_js: String::new(),
+        }
+    }
+
+    #[test]
+    fn inline_math_keeps_following_punctuation_on_its_line() {
+        let ctx = context_with_cached_math();
+
+        let html = parse_inline_markdown(&ctx, "em $A$. E", false);
+
+        assert_eq!(
+            html,
+            format!("em <span style=\"white-space: nowrap;\">{}.</span> E", MATH)
+        );
+    }
+
+    #[test]
+    fn inline_math_keeps_consecutive_punctuation_on_its_line() {
+        let ctx = context_with_cached_math();
+
+        let html = parse_inline_markdown(&ctx, "($A$).", false);
+
+        assert_eq!(
+            html,
+            format!("(<span style=\"white-space: nowrap;\">{}).</span>", MATH)
+        );
+    }
+
+    #[test]
+    fn inline_math_followed_by_space_is_not_wrapped() {
+        let ctx = context_with_cached_math();
+
+        let html = parse_inline_markdown(&ctx, "em $A$ e", false);
+
+        assert_eq!(html, format!("em {} e", MATH));
+    }
 }
