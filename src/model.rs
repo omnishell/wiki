@@ -683,7 +683,7 @@ pub fn render_latex_expr(wiki_dir: &Path, expr: &str, inline: bool) -> Option<St
     if !output.status.success() && output.stdout.is_empty() {
         return None;
     }
-    let mut svg = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut svg = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if svg.trim().is_empty() {
         return None;
     }
@@ -917,5 +917,19 @@ fn extract_quoted_field(s: &str, key: &str) -> Option<String> {
     } else {
         let end = rest.find(',').unwrap_or(rest.len());
         Some(rest[..end].to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_latex_closes_span_right_after_svg() {
+        let wiki_dir = Path::new(".");
+
+        let html = render_latex_expr(wiki_dir, "A", true).unwrap();
+
+        assert!(html.ends_with("</svg></span>"));
     }
 }
