@@ -486,7 +486,7 @@ fn render_single_page(
         }
     }
 
-    let final_html = render_template(&state, raw_layout, &body_html);
+    let final_html = render_template(&state, tmpl_path, raw_layout, &body_html);
     let out_path = ctx
         .cfg
         .build_dir

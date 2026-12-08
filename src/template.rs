@@ -2,7 +2,10 @@ use crate::model::{glob_match, parse_kv_args, RenderState, WikiContext};
 use crate::parser::listing_pages;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const MAX_INCLUDE_DEPTH: usize = 64;
 
 pub fn build_featured_html(ctx: &WikiContext) -> String {
     let featured_list: Vec<String> = if !ctx.omni.featured.is_empty() {
@@ -890,7 +893,122 @@ pub fn partial_help(ctx: &WikiContext, args: &str) -> String {
     html
 }
 
-pub fn render_template(state: &RenderState, raw_layout: &str, body_content: &str) -> String {
+fn resolve_include_path(ctx: &WikiContext, source_path: &Path, raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = source_path.parent() {
+        candidates.push(parent.join(path));
+    }
+    candidates.push(ctx.cfg.template_dir.join(path));
+    candidates.push(ctx.cfg.wiki_dir.join(path));
+    candidates.push(path.to_path_buf());
+
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn expand_includes(
+    ctx: &WikiContext,
+    text: &str,
+    source_path: &Path,
+    depth: usize,
+    stack: &mut Vec<PathBuf>,
+) -> String {
+    if depth > MAX_INCLUDE_DEPTH {
+        eprintln!(
+            "wiki:error: Maximum include depth ({}) exceeded in {}",
+            MAX_INCLUDE_DEPTH,
+            source_path.display()
+        );
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rem = text;
+
+    while let Some(i1) = rem.find("{{") {
+        let pre = &rem[..i1];
+        let rest = &rem[i1 + 2..];
+        let Some(i2) = rest.find("}}") else {
+            out.push_str(pre);
+            out.push_str("{{");
+            out.push_str(rest);
+            return out;
+        };
+        let inner = rest[..i2].trim();
+
+        let include_args = inner.strip_prefix("include").and_then(|after| {
+            if after.is_empty() {
+                Some("")
+            } else if after.starts_with(char::is_whitespace) {
+                Some(after.trim())
+            } else {
+                None
+            }
+        });
+
+        if let Some(args) = include_args {
+            let include_path = parse_kv_args(args)
+                .into_iter()
+                .find_map(|(k, v)| if k == "path" { Some(v) } else { None })
+                .filter(|p| !p.is_empty());
+
+            if let Some(include_path) = include_path {
+                if let Some(resolved) = resolve_include_path(ctx, source_path, &include_path) {
+                    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+                    if stack.contains(&canonical) {
+                        eprintln!(
+                            "wiki:error: Recursive include detected: {}",
+                            resolved.display()
+                        );
+                    } else if let Ok(content) = fs::read_to_string(&resolved) {
+                        stack.push(canonical);
+                        let expanded =
+                            expand_includes(ctx, &content, &resolved, depth + 1, stack);
+                        stack.pop();
+                        out.push_str(pre);
+                        out.push_str(&expanded);
+                        rem = &rest[i2 + 2..];
+                        continue;
+                    } else {
+                        eprintln!(
+                            "wiki:warning: Could not read include file: {}",
+                            resolved.display()
+                        );
+                    }
+                } else {
+                    eprintln!("wiki:warning: Include file not found: {}", include_path);
+                }
+            } else {
+                eprintln!("wiki:warning: Include requires a path=<file> argument");
+            }
+        }
+
+        out.push_str(pre);
+        out.push_str("{{");
+        out.push_str(&rest[..i2]);
+        out.push_str("}}");
+        rem = &rest[i2 + 2..];
+    }
+    out.push_str(rem);
+    out
+}
+
+pub fn render_template(
+    state: &RenderState,
+    template_path: &Path,
+    raw_layout: &str,
+    body_content: &str,
+) -> String {
+    let mut include_stack: Vec<PathBuf> = Vec::new();
+    if let Ok(canonical) = fs::canonicalize(template_path) {
+        include_stack.push(canonical);
+    }
+    let raw_layout = expand_includes(state.ctx, raw_layout, template_path, 0, &mut include_stack);
+
     let mut layout_out: Vec<String> = Vec::new();
     let mut skip = false;
 

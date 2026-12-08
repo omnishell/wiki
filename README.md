@@ -2,18 +2,19 @@
 
 # About
 
-**`wiki`** is a fast, full-featured static site and personal knowledge base generator built for the [Omni Shell Framework](../omni/README.md). It compiles `.md` and `.wiki` files into self-contained, interlinked HTML websites featuring incremental content-hash caching, parallel multi-job builds, server-side LaTeX math rendering (`bin/latex`), SVG node-edge diagram generation, structured knowledge blocks (`def`, `table`, `diagram`, `quote`, `code`, `tex`, `plain`), semantic cross-references, dynamic page/block listings and counters, client-side search indexing (`search_index.json`), automatic `sitemap.xml` generation, a built-in HTTP preview server (`bin/server`), and Vim syntax/autocompletion plugins (`utils/vim/`).
+**`wiki`** is a fast, full-featured static site and personal knowledge base generator built for the [Omni Shell Framework](../omni/README.md). It compiles `.md` and `.wiki` files into self-contained, interlinked HTML websites featuring incremental content-fingerprint caching, parallel multi-job builds, server-side LaTeX math rendering (`bin/latex`), SVG node-edge diagram generation, structured knowledge blocks, semantic cross-references, dynamic page/block listings and counters, a client-side search index (`index.json`), a definition graph (`defs.json`), optional `sitemap.xml` generation, a built-in HTTP preview server (`bin/server`) with watch mode, and Vim syntax/autocompletion support (`utils/vim/`).
 
 ## Key Features
 
-- **Incremental & Parallel Builds (`wiki build`)**: Tracks SHA-1 hashes of pages, templates, static files, and global references in `.cache/` to re-render only modified pages across configurable parallel worker jobs (`-j|--jobs`), or compile a single page on the fly (`wiki build <wiki>.<page>`).
+- **Incremental & Parallel Builds (`wiki build`)**: Tracks page source fingerprints (mtime, size, and content hash), template tree fingerprints, and static/asset fingerprints in the cache directory (`.cache/` inside the output directory by default). Only changed pages are re-rendered, across configurable parallel worker jobs (`-j|--jobs`). A single page can be compiled on the fly with `wiki build <wiki>.<page>`.
 - **Rich Academic & Technical Markup**:
   - Inline (`$...$`) and display (`$$...$$`) LaTeX math compiled via `bin/latex`.
-  - Structured semantic blocks (`def` definitions with `term`, `context`, `idea`, `details`, `related`; ASCII `table` to HTML; `diagram` to auto-laid-out SVG; `quote`; `code`; `tex`; `plain`; plus custom CSS blocks).
-  - Anchors (`{{#id}}`), numbered sequential occurrences (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), and internal page links (`{{page:<slug>:<label>}}`).
-- **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted, paginated lists or counts of pages and semantic blocks directly inside any page or template.
-- **Customizable Layouts & Partials**: Full HTML template engine with automatic navigation menu (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), table of contents (`toc`), search modal (`wiki.search`), theme/font settings (`wiki.settings`), tags (`wiki.tags`), and related pages (`wiki.related`).
-- **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`) and `<C-x><C-o>` omni-completion (`filetype/wiki.vim`) for blocks, listings, partials, page slugs, and reference keys.
+  - Structured blocks for definitions (`def`), ASCII tables (`table`), SVG diagrams (`diagram`), quotes (`quote`), code (`code`), TeX (`tex`), plain/preformatted text (`plain`, `pre`), collapsible content (`hide`), layout containers (`row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid`), and custom CSS blocks.
+  - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), and internal page links (`{{page:<slug>:<label>}}`).
+- **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
+- **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
+- **Search, Definitions & Sitemap Outputs**: Generates `index.json` for client-side search, `defs.json` for definition relationships, and `sitemap.xml` when a domain is configured.
+- **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`), buffer-word autocompletion, and formatting shortcuts (`filetype/wiki.vim`) for `.wiki` files.
 
 ---
 
@@ -40,13 +41,15 @@ omni tools use -u https://github.com/omnishell/wiki.git
 
 ## Optional: Vim Syntax & Autocompletion Plugin
 
-To enable `.wiki` filetype detection, syntax highlighting, and `<C-x><C-o>` omni-completion in Vim/Neovim:
+To enable `.wiki` filetype detection, syntax highlighting, buffer-word autocompletion, and formatting shortcuts in Vim/Neovim:
 
 ```bash
 mkdir -p ~/.vim/syntax ~/.vim/ftplugin
 ln -sf /path/to/omni/wiki/utils/vim/syntax/wiki.vim ~/.vim/syntax/wiki.vim
 ln -sf /path/to/omni/wiki/utils/vim/filetype/wiki.vim ~/.vim/ftplugin/wiki.vim
 ```
+
+The filetype plugin provides insert/visual-mode shortcuts for inline code (`<C-l>`), bold (`<C-b>`), and underline (`<C-u>`), plus lightweight completion based on words already present in the current buffer.
 
 ---
 
@@ -62,16 +65,16 @@ wiki ls
 wiki new|set <wiki_name> -p|--path <root_path> \
   [-c|--contents <contents_dir>] \
   [-d|--dist <dist_dir>] \
-  [-t|--templates <templates_dir>] \
+  [-t|--template|--templates <templates_dir>] \
   [-s|--static <static_dir>] \
   [-a|--assets <assets_dir>] \
-  [-D|--domain <https://example.com>]
+  [-D|--domain|--url <https://example.com>]
 
 # Unregister a wiki
 wiki rm <wiki_name>
 ```
 
-By default, creating a new wiki initializes the directory layout (`contents/`, `dist/`, `templates/`, `static/`, `assets/`) and copies the default theme assets and templates.
+When a new wiki is registered, the default paths are `content/` (sources), `dist/` (output), `templates/`, `static/`, and `assets/` under `root_path`. Registering a wiki stores its configuration; it does not create the source or template directories for you. `wiki build` creates the output and cache directories as needed.
 
 ---
 
@@ -84,7 +87,7 @@ wiki build <wiki_name> [-j|--jobs <N>]
 # Force a full rebuild ignoring cache
 wiki build <wiki_name> --rebuild
 
-# Build a single page within a wiki (e.g., contents/math/algebra.md -> mywiki.math.algebra)
+# Build a single page within a wiki (e.g., content/math/algebra.md -> mywiki.math.algebra)
 wiki build <wiki_name>.<page_slug>
 
 # Build using custom directory overrides
@@ -97,9 +100,17 @@ wiki build [<wiki_name>] \
   [-C|--cache <dir>] \
   [-j|--jobs <N>]
 
-# Serve the built wiki locally (uses bin/server with netcat fallback; default port: 8080)
-wiki serve <wiki_name> [-p|--port <port>]
+# Serve the built wiki locally (uses bin/server; default port: 8080)
+wiki serve <wiki_name> [-p|--port <port>] [-o|--open]
+
+# Rebuild on changes and serve live (uses .watch/ unless -d is given)
+wiki serve <wiki_name> -w|--watch [-p|--port <port>] [-o|--open] \
+  [-C|--cache <dir>] [-j|--jobs <N>]
 ```
+
+Without `--watch`, `wiki serve` requires an existing output directory. With `--watch`, the server rebuilds changed content/templates and reloads the browser automatically. `--open` opens the site in the default browser.
+
+Build outputs include the compiled HTML tree, `index.json` (search data), `defs.json` (definition graph), `_static/` (copied static files), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
 
 ---
 
@@ -108,10 +119,10 @@ wiki serve <wiki_name> [-p|--port <port>]
 ### Pages (`wiki pages`)
 
 ```bash
-# List all pages in a wiki (dot-separated slugs)
+# List all registered pages in a wiki
 wiki pages ls <wiki_name>
 
-# Create a new page (optionally initialized from a registered template)
+# Register a new page path (optionally with a template association)
 wiki pages new|set <wiki_name> -p|--page <relative/path.md> [-t|--template <template_name>]
 
 # Delete a page from a wiki (supports dot-slug notation like `notes.intro`)
@@ -122,9 +133,11 @@ wiki pages rm <wiki_name> -p|--page <page_slug>
 
 ```bash
 wiki template ls
-wiki template new|set <template_name> -p|--path <path/to/template.md>
+wiki template new|set <template_name> -p|--path <path/to/template.html>
 wiki template rm <template_name>
 ```
+
+A page can select a registered template with `template: <template_name>` in its frontmatter. Unregistered template names are resolved relative to the wiki's templates directory. A directory's `index` page can provide the default template for pages in that directory.
 
 ### Topics & External References (`wiki topic` & `wiki ref`)
 
@@ -174,15 +187,38 @@ Define page metadata at the top of a `.md` or `.wiki` file:
 ---
 title: Linear Algebra Notes
 weight: 10
+template: default
 tags: math, linear-algebra, matrices
-thumb: assets/matrix.png
+thumb: ./matrix.png
 author: alice
-related: math/calculus.md, math/spectral.md
-partials: menu, breadcrumb, search, settings, help
+related: root=math globals.tags=linear-algebra
+partials: menu, breadcrumb, featured
 ---
 ```
 
-### Inline Formatting & Math
+Common keys:
+
+| Key | Description |
+| :--- | :--- |
+| `title` | Display name used in menus, breadcrumbs, and `{{ page.title }}`. |
+| `weight` | Numeric sort weight; smaller values come first. Numeric filename prefixes such as `01.intro.md` also provide implicit weights. |
+| `template` | Registered template name or path to a layout template. |
+| `tags` | Comma-separated tags used by search, tag listings, and `globals.tags` filters. |
+| `thumb` | Thumbnail image; relative paths such as `./image.png` resolve under `_assets/`. |
+| `author` | Registered author ID, a display name, or inline `name=... url=...` metadata. |
+| `related` | Arguments passed to the pages listing used by the `related` partial (for example `root=math globals.tags=linear-algebra`). |
+| `partials` | Comma-separated layout parts to enable/disable: `menu`, `breadcrumb`, `featured` (use `false` or `0` to disable one). |
+
+Any other key is available to templates as `{{ page.<key> }}` or `{{ wiki.frontmatter.<key> }}`. Metadata can also be written inside the page body with a `globals` block:
+
+```wiki
+{{ block.globals }}
+:: title: Linear Algebra Notes
+:: weight: 10
+{{ block.end }}
+```
+
+### Headings, Sections, Text & Math
 
 | Syntax | Output |
 | :--- | :--- |
@@ -191,48 +227,54 @@ partials: menu, breadcrumb, search, settings, help
 | `++underline++` | <ins>Underline</ins> (`<ins>`) |
 | `` `inline code` `` | `<code>inline code</code>` |
 | `$E = mc^2$` | Inline LaTeX math |
-| `$$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$` | Display LaTeX math block |
-| `[Link Text](other-page.md)` | Link (`.md` / `.wiki` extensions are automatically converted to `.html`) |
+| `$$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$` | Display LaTeX math (or use a `tex` block for multi-line formulas) |
+| `[Link Text](other-page.md)` | Link (`.md` / `.markdown` extensions are automatically converted to `.html`) |
 | `{{page:notes.intro:Introduction}}` | Cross-link to wiki page slug `notes.intro` with label `Introduction` |
 | `{{<topic>:<ref>:<label>}}` | External reference link configured via `wiki ref` |
 | `{{#thm-1}}` | Create named anchor `#thm-1` |
-| `{{=thm-1}}` | Auto-incremented numbered link (`1`, `2`, ...) pointing to `#thm-1` |
+| `{{=thm-1}}` | Link to `#thm-1`, displaying the anchor name as the link text |
+
+Headings use `#` through `######` (and `#!` for an `<h0>` headline) and automatically populate the table of contents. Optional `{align=center, ...}` attributes after a heading apply inline CSS. Lines beginning with `@`, `@@`, etc. create nested `<section>` containers. Unordered lists use `-`, `*`, or `+`; ordered lists use `1.`, `2.`, etc.
 
 ### Semantic Blocks (`{{ block.<type> }} ... {{ block.end }}`)
 
-Blocks can be written as `{{ block.<type> [attrs] }} ... {{ block.end }}` or shorthand `{{<type>}} ... {{end}}`:
+Blocks use `{{ block.<type> }}` to open and `{{ block.end }}` to close. Fields are written as `:: key: value`; multiline values continue until the next field, and blocks can be nested.
 
 1. **Definition Block (`def`)**:
    ```wiki
-   {{ block.def id=group }}
+   {{ block.def }}
    :: term: Group
    :: context: Abstract Algebra
    :: idea: A set equipped with an associative binary operation, an identity element, and inverses.
    :: details:
    Formally, $(G, \cdot)$ satisfies closure, associativity, identity $e$, and inverse $g^{-1}$.
-   :: related: Ring | ring.html, Field | field.html
+   :: related: math.ring, math.field
    {{ block.end }}
    ```
+   The anchor is derived from `context` and `term`, so this definition can be referenced as `{{def:abstract-algebra.group}}`. `related` accepts comma-separated block references or `def.`-prefixed reference keys.
 2. **ASCII Table Block (`table`)**:
    ```wiki
    {{ block.table }}
-   +--------+--------+
-   | Header | Value  |
-   +--------+--------+
-   | Alpha  | 100    |
-   +--------+--------+
+   Name    Value
+   ------  ------
+   Alpha   100
+   Beta    200
+   ------------
+   Sample caption
    {{ block.end }}
    ```
+   Columns are separated by two or more spaces. Separator lines made of `-`, `=`, or `_` mark the header rule and, when a second one is present, the end of the table body; text after the final separator becomes the caption.
 3. **SVG Diagram Block (`diagram`)**:
    ```wiki
    {{ block.diagram }}
-   :: node: [A] Source (top)
-   :: node: [B] Transform (right)
-   :: node: [C] Sink (bottom)
-   :: arrow: [A] -> [B] : parse
-   :: 2-arrow: [B] <-> [C] : sync
+   :: node: A, x=0, y=0, border=rounded, text=Source
+   :: node: B, x=1, y=0, border=rounded, text=Transform
+   :: node: C, x=0, y=1, border=rounded, text=Sink
+   :: arrow: A, B, label=parse
+   :: arrow: B, C, label=sync
    {{ block.end }}
    ```
+   Node and arrow properties are comma-separated. Nodes support `x`, `y`, `border` (`rounded`, `squared`, `none`), `bg`, `class`, and `text`. Arrows support positional `source, target` or `source=`, `target=`, plus `label`, `style`, `format`, `color`, `class`, and `size`.
 4. **Quote Block (`quote`)**:
    ```wiki
    {{ block.quote }}
@@ -247,29 +289,129 @@ Blocks can be written as `{{ block.<type> [attrs] }} ... {{ block.end }}` or sho
        return n if n < 2 else fib(n - 1) + fib(n - 2)
    {{ block.end }}
    ```
-6. **LaTeX Block (`tex`)** and **Plain Unparsed Block (`plain`)**:
-   `{{ block.tex }} ... {{ block.end }}` and `{{ block.plain }} ... {{ block.end }}`.
+   Use `numbered=true` for line numbers. A missing language (or `lang=plaintext` / `lang=none`) renders without syntax highlighting.
+6. **TeX, Plain & Preformatted Blocks**:
+   - `{{ block.tex }} ... {{ block.end }}` renders LaTeX to SVG.
+   - `{{ block.plain }} ... {{ block.end }}` emits raw content with preserved whitespace.
+   - `{{ block.pre }} ... {{ block.end }}` emits escaped preformatted content.
+7. **Other Built-in Blocks**:
+   - `hide` — collapsible `<details>` content with `:: title:` and `:: hide:` fields.
+   - `row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid` — layout/content containers that can hold nested blocks.
+   - `blockquote` — wraps raw lines in `<blockquote>`.
+   - `comment` — discarded content; `globals` — page metadata (see above).
+8. **Custom Blocks**: Register a block name with `wiki block new|set <name> -c <css_class>`; `{{ block.<name> }} ... {{ block.end }}` wraps its contents in `<div class="<css_class>">`.
 
 ### Dynamic Listings & Counters (`list.*` & `count.*`)
 
 Query pages or blocks across the wiki:
 
 ```wiki
-# List up to 10 pages in `notes/` tagged `math`, sorted by weight
-{{ list.pages dir=notes tags=math sort=weight max=10 style=bullet date=true }}
+# Pages under the current directory
+{{ list.pages }}
 
-# List all `def` blocks across the wiki in a 2-column box grid with pagination
-{{ list.blocks def style=box cols=2 paginate=true max=12 sort=alpha }}
+# Pages under notes/, one directory deep, tagged math
+{{ list.pages root=notes depth=1 globals.tags=math }}
 
-# Output total count of pages or specific blocks matching filters
-{{ count.pages dir=notes tags=math }}
-{{ count.blocks def dir=notes }}
+# Definitions on the current page
+{{ list.block.def }}
+
+# Definitions from notes/, with their context prefixes
+{{ list.block.def root=notes context=true }}
+
+# Definitions from one specific page
+{{ list.block.def page=notes.intro }}
+
+# Output total counts
+{{ count.pages root=notes globals.tags=math }}
+{{ count.block.def root=notes }}
 ```
 
-### Layout & Page Partials
+`list.pages` and `count.pages` accept `root`, `pattern` (filename glob), `depth`, `exclude`, and arbitrary `globals.<key>=<glob>` filters. `list.pages` additionally accepts `page_label=title|name|weight|globals.<key>`.
 
-Available placeholders for HTML templates (`templates/layout.html`) and pages:
+`list.block.<type>` and `count.block.<type>` accept `root`, `depth`, `page` (a page slug), and `exclude`; `list.block.<type>` also accepts `context=true` to prefix entries with their definition context. The page-scoped forms `{{ list.<type>:<page_slug> }}` and `{{ count.<type>:<page_slug> }}` are also supported.
 
-- **Page Content & Metadata**: `{{ page.body }}`, `{{ page.title }}`, `{{ page.name }}`, `{{ page.<frontmatter_key> }}`, `{{ toc }}`, `{{ files }}`
-- **Wiki Components**: `{{ wiki.head }}`, `{{ wiki.menu }}`, `{{ wiki.featured }}`, `{{ wiki.breadcrumb }}`, `{{ wiki.search }}`, `{{ wiki.settings }}`, `{{ wiki.help }}`, `{{ wiki.author }}`, `{{ wiki.tags }}`, `{{ wiki.thumb }}`, `{{ wiki.related }}`
-- **Date & Time**: `{{ datetime.year }}`, `{{ datetime.now }}`
+### Layout Templates, Partials & Includes
+
+A layout is a normal HTML file; the page content is inserted where it contains `{{ page.body }}`. The default layout path is `templates/layout.html`, but pages can select another registered template or template path through frontmatter.
+
+```html
+<!DOCTYPE html>
+<html>
+<head>{{ wiki.head title="My Wiki" css="/_static/style.css" }}</head>
+<body>
+{{ include path=partials/header.html }}
+<main>{{ page.body }}</main>
+{{ include path=partials/footer.html }}
+</body>
+</html>
+```
+
+#### HTML Includes
+
+Use `{{ include path=<path> }}` inside a layout (or inside another included HTML file) to insert the contents of an HTML file:
+
+```html
+{{ include path=partials/header.html }}
+{{ include path="partials/nav.html" }}
+{{ include path=/absolute/path/to/banner.html }}
+```
+
+- The included file is inserted before the rest of the template is rendered, so placeholders and other directives inside it are processed normally.
+- Includes may be nested and are expanded recursively. Recursive cycles and missing files emit a warning; the original tag is left in place.
+- A relative `path` is resolved against, in order: the directory of the including template, the configured templates directory, and the wiki root. Absolute paths are used as-is.
+- Quote paths containing spaces (for example `path="partials/my header.html"`).
+- Keep included files under `templates/` when possible: that tree is fingerprinted, so edits automatically trigger a rebuild.
+
+#### Template Placeholders
+
+| Placeholder | Description |
+| :--- | :--- |
+| `{{ page.body }}` | Parsed page content. |
+| `{{ page.title }}` | Page title (falls back to the page slug). |
+| `{{ page.name }}` | Page slug, e.g. `notes.intro`. |
+| `{{ page.<key> }}` | Any frontmatter/globals key. |
+| `{{ wiki.frontmatter.<key> }}` | Alternative form for frontmatter/globals keys. |
+| `{{ toc }}` | Table of contents; place on its own line in page content. |
+| `{{ wiki.head ... }}` / `{{ head ... }}` | `<head>` boilerplate. Args: `title`, `css`, `js`, `thumb`. |
+| `{{ wiki.menu ... }}` / `{{ menu ... }}` | Navigation tree. Args: `root`, `depth`, `type`, `root_label`, `page_label`, `exclude`, `closed`, `open_current`, `collapsible`. |
+| `{{ wiki.breadcrumb ... }}` / `{{ breadcrumb ... }}` | Breadcrumb trail. Args: `root_label`, `page_label`/`label`, `sep`. |
+| `{{ wiki.featured }}` | Featured/top-level pages menu. |
+| `{{ wiki.search ... }}` / `{{ search ... }}` | Search UI. Args: `modal`, `page`, `placeholder`. |
+| `{{ wiki.settings ... }}` / `{{ settings ... }}` | Settings UI. Args: `label`, `icon`, `content_align`, `content_align_desc`, `button`, `themes_selector`, `themes_path`, `themes_desc`. |
+| `{{ wiki.help ... }}` / `{{ help ... }}` | Help UI. Args: `button`, `label`, `icon`, plus `key=description` rows. |
+| `{{ wiki.author ... }}` / `{{ author ... }}` | Author metadata. Arg: `prefix`. |
+| `{{ wiki.tags ... }}` / `{{ tags ... }}` | Tag list. Arg: `prefix`. |
+| `{{ wiki.thumb }}` | Page thumbnail figure. |
+| `{{ wiki.related ... }}` / `{{ related ... }}` | Related-pages listing. Arg: `title`, plus pages-listing filters. |
+| `{{ datetime.year }}` | Current build year. |
+| `{{ datetime.now }}` | Current build timestamp. |
+
+Simple conditionals are supported on their own lines:
+
+```html
+{% if 'notes' in page.name %}
+  <p>This page belongs to the notes section.</p>
+{% else %}
+  <p>This is another section.</p>
+{% endif %}
+```
+
+The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is also supported.
+
+---
+
+## 5. Build Outputs & Cache
+
+- HTML files are written under the output directory using the page slug path (for example `notes.intro` -> `notes/intro.html`).
+- `index.json` contains the client-side search index for pages, tags, and blocks.
+- `defs.json` contains definition URLs and dependency/reverse-dependency relationships.
+- `sitemap.xml` is generated when the wiki has a `domain` configured.
+- `_static/` mirrors the static directory; `_assets/` mirrors the assets directory and may contain generated WebP files.
+- The cache directory (by default `<dist>/.cache/`) stores per-page metadata and search-index fragments used by incremental builds. Use `--rebuild` to ignore it, or `-C|--cache <dir>` to place it elsewhere.
+
+---
+
+## 6. Vim Integration (`utils/vim/`)
+
+- `syntax/wiki.vim` highlights wiki markup, blocks, inline/display LaTeX, and embedded code fences/`block.code` languages.
+- `filetype/wiki.vim` adds buffer-word autocompletion and insert/visual-mode formatting shortcuts for inline code, bold, and underline.
