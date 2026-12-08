@@ -1,3 +1,4 @@
+use crate::bundle::{bundle_key, split_refs};
 use crate::model::{glob_match, parse_kv_args, RenderState, WikiContext};
 use crate::parser::listing_pages;
 use std::collections::{HashMap, HashSet};
@@ -497,13 +498,18 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
         h_title
     );
 
-    let css_items: Vec<&str> = if h_css.is_empty() {
-        vec![""]
+    let css_items = split_refs(&h_css);
+    let css_bundle = if css_items.is_empty() {
+        None
     } else {
-        h_css.split(',').collect()
+        state.ctx.css_bundles.get(&bundle_key(&css_items))
     };
-    for item in css_items {
-        out.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", item));
+    if let Some(bundle) = css_bundle {
+        out.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", bundle));
+    } else {
+        for item in &css_items {
+            out.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", item));
+        }
     }
 
     out.push_str("<link rel=\"icon\" type=\"image/png\" href=\"/_static/favicon/favicon-96x96.png\" sizes=\"96x96\">\n");
@@ -512,7 +518,18 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
     out.push_str("<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/_static/favicon/apple-touch-icon.png\">\n");
     out.push_str("<meta name=\"apple-mobile-web-app-title\" content=\"ximenesyuri\">\n");
     out.push_str("<link rel=\"manifest\" href=\"/_static/favicon/site.webmanifest\">\n");
-    out.push_str(&format!("<script type=\"module\" src=\"{}\"></script>\n", h_js));
+    let js_items = split_refs(&h_js);
+    let js_src = if js_items.is_empty() {
+        h_js.as_str()
+    } else {
+        state
+            .ctx
+            .js_bundles
+            .get(&bundle_key(&js_items))
+            .map(|s| s.as_str())
+            .unwrap_or(h_js.as_str())
+    };
+    out.push_str(&format!("<script type=\"module\" src=\"{}\"></script>\n", js_src));
 
     if !h_thumb.is_empty() {
         out.push_str(&format!("<meta property=\"og:title\" content=\"{}\">\n", h_title));

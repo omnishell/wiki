@@ -1,4 +1,5 @@
 mod blocks;
+mod bundle;
 mod diagram;
 mod model;
 mod parser;
@@ -68,7 +69,10 @@ fn main() {
     // 2. Sync _static only if static fingerprint changed or force_rebuild
     sync_static_if_needed(&cfg, force_rebuild);
 
-    // 3. Walk SOURCEDIR for *.wiki and *.md files
+    // 3. Bundle & minify CSS/JS referenced by {{ wiki.head }}
+    let bundles = bundle::prepare_bundles(&cfg, &omni);
+
+    // 4. Walk SOURCEDIR for *.wiki and *.md files
     let mut source_files: Vec<PathBuf> = Vec::new();
     collect_wiki_files(&cfg.source_dir, &mut source_files);
     source_files.sort();
@@ -328,6 +332,8 @@ fn main() {
         refs,
         latex_cache: RwLock::new(initial_latex),
         layout_cache,
+        css_bundles: bundles.css,
+        js_bundles: bundles.js,
         wiki_menu_html: String::new(),
         wiki_featured_html: String::new(),
         search_js,

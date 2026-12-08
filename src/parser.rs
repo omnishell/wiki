@@ -2200,6 +2200,8 @@ mod tests {
             refs: HashMap::new(),
             latex_cache: RwLock::new(latex),
             layout_cache: HashMap::new(),
+            css_bundles: HashMap::new(),
+            js_bundles: HashMap::new(),
             wiki_menu_html: String::new(),
             wiki_featured_html: String::new(),
             search_js: String::new(),

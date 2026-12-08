@@ -13,6 +13,7 @@
   - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), and internal page links (`{{page:<slug>:<label>}}`).
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
+- **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
 - **Search, Definitions & Sitemap Outputs**: Generates `index.json` for client-side search, `defs.json` for definition relationships, and `sitemap.xml` when a domain is configured.
 - **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`), buffer-word autocompletion, and formatting shortcuts (`filetype/wiki.vim`) for `.wiki` files.
 
@@ -110,7 +111,17 @@ wiki serve <wiki_name> -w|--watch [-p|--port <port>] [-o|--open] \
 
 Without `--watch`, `wiki serve` requires an existing output directory. With `--watch`, the server rebuilds changed content/templates and reloads the browser automatically. `--open` opens the site in the default browser.
 
-Build outputs include the compiled HTML tree, `index.json` (search data), `defs.json` (definition graph), `_static/` (copied static files), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
+Build outputs include the compiled HTML tree, `index.json` (search data), `defs.json` (definition graph), `_static/` (copied static files plus generated bundles), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
+
+### CSS/JS Bundling & Minification
+
+During each build, the files referenced by the `css` and `js` arguments of `{{ wiki.head }}` are bundled and minified automatically:
+
+- Each unique CSS/JS entry list produces one bundle file next to its first entry under `_static/`, named like `<name>.<hash>.bundle.min.css` or `<name>.<hash>.bundle.min.js`.
+- CSS `@import` rules that resolve to local static files are inlined recursively. Remote imports and `layer()`/`supports()` imports are preserved and kept at the top of the bundle.
+- JS static `import`/`export ... from` dependencies are resolved recursively and bundled with a small module runtime; dynamic `import()` calls are left untouched.
+- The generated HTML links to the bundle instead of the original entry files. If an entry cannot be resolved or uses unsupported module syntax, the original links are kept as a fallback.
+- Bundles are regenerated when their source files change. Original static files remain available under `_static/` for dynamic imports or direct links.
 
 ---
 
@@ -372,7 +383,7 @@ Use `{{ include path=<path> }}` inside a layout (or inside another included HTML
 | `{{ page.<key> }}` | Any frontmatter/globals key. |
 | `{{ wiki.frontmatter.<key> }}` | Alternative form for frontmatter/globals keys. |
 | `{{ toc }}` | Table of contents; place on its own line in page content. |
-| `{{ wiki.head ... }}` / `{{ head ... }}` | `<head>` boilerplate. Args: `title`, `css`, `js`, `thumb`. |
+| `{{ wiki.head ... }}` / `{{ head ... }}` | `<head>` boilerplate. Args: `title`, `css`, `js`, `thumb`. Local `css`/`js` files are bundled and minified automatically. |
 | `{{ wiki.menu ... }}` / `{{ menu ... }}` | Navigation tree. Args: `root`, `depth`, `type`, `root_label`, `page_label`, `exclude`, `closed`, `open_current`, `collapsible`. |
 | `{{ wiki.breadcrumb ... }}` / `{{ breadcrumb ... }}` | Breadcrumb trail. Args: `root_label`, `page_label`/`label`, `sep`. |
 | `{{ wiki.featured }}` | Featured/top-level pages menu. |

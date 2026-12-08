@@ -70,6 +70,8 @@ pub struct WikiContext {
     pub refs: HashMap<String, String>,
     pub latex_cache: RwLock<HashMap<String, String>>,
     pub layout_cache: HashMap<PathBuf, String>,
+    pub css_bundles: HashMap<String, String>,
+    pub js_bundles: HashMap<String, String>,
     pub wiki_menu_html: String,
     pub wiki_featured_html: String,
     pub search_js: String,
