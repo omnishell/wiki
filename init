@@ -566,11 +566,11 @@ FLAGS:
         mkdir -p "$_WIKI_DIR/bin"
         if [[ -f "$_WIKI_DIR/src/main.rs" ]]; then
             __log "Compiling native Rust builder..." -t info -l wiki
-            rustc -C opt-level=3 --edition=2021 "$_WIKI_DIR/src/main.rs" -o "$_WIKI_DIR/bin/builder" && chmod +x "$_WIKI_DIR/bin/builder" || return 1
+            rustc -C opt-level=3 -C strip=debuginfo --edition=2021 "$_WIKI_DIR/src/main.rs" -o "$_WIKI_DIR/bin/builder" && chmod +x "$_WIKI_DIR/bin/builder" || return 1
         fi
         if [[ -f "$_WIKI_DIR/src/server.rs" ]]; then
             __log "Compiling native Rust server..." -t info -l wiki
-            rustc -C opt-level=3 --edition=2021 "$_WIKI_DIR/src/server.rs" -o "$_WIKI_DIR/bin/server" && chmod +x "$_WIKI_DIR/bin/server" || return 1
+            rustc -C opt-level=3 -C strip=debuginfo --edition=2021 "$_WIKI_DIR/src/server.rs" -o "$_WIKI_DIR/bin/server" && chmod +x "$_WIKI_DIR/bin/server" || return 1
         fi
     }
 
@@ -630,7 +630,7 @@ FLAGS:
             if [[ -f "$_WIKI_DIR/src/server.rs" ]]; then
                 mkdir -p "$_WIKI_DIR/bin"
                 __log "Compiling native Rust server..." -t info -l wiki
-                rustc -C opt-level=3 --edition=2021 "$_WIKI_DIR/src/server.rs" -o "$server_bin" && chmod +x "$server_bin" || return 1
+                rustc -C opt-level=3 -C strip=debuginfo --edition=2021 "$_WIKI_DIR/src/server.rs" -o "$server_bin" && chmod +x "$server_bin" || return 1
             else
                 __log "Server binary not found at $server_bin" -t error -l wiki
                 return 1

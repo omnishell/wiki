@@ -25,19 +25,23 @@ fn main() {
     let _ = fs::create_dir_all(&cfg.cache_dir);
     let _ = fs::create_dir_all(&cfg.build_dir);
 
-    let omni = if let Some(cfg_file) = find_arg_val("--config") {
-        load_omni_env(Path::new(&cfg_file))
+    let config_path = find_arg_val("--config");
+    let omni = if let Some(cfg_file) = config_path.as_deref() {
+        load_omni_env(Path::new(cfg_file))
     } else {
         Default::default()
     };
 
     let mut force_rebuild = cfg.force_rebuild;
 
-    // 1. Check template + builder binary content fingerprint
-    let tmpl_hash = compute_tree_fingerprint(&[
+    // 1. Check template + builder binary + registration config content fingerprint
+    let mut tmpl_hash = compute_tree_fingerprint(&[
         cfg.template_dir.clone(),
         env::current_exe().unwrap_or_default(),
     ]);
+    if let Some(cfg_file) = config_path.as_deref() {
+        tmpl_hash.push_str(&compute_config_fingerprint(Path::new(cfg_file)));
+    }
     let tmpl_cache_file = cfg.cache_dir.join("rust_tmpl.hash");
     let old_tmpl_hash = fs::read_to_string(&tmpl_cache_file).unwrap_or_default();
     if tmpl_hash != old_tmpl_hash.trim() {
@@ -1005,6 +1009,15 @@ fn compute_tree_fingerprint(paths: &[PathBuf]) -> String {
     }
     acc.sort();
     format!("{:016x}", fnv1a_hash(acc.join("\n").as_bytes()))
+}
+
+fn compute_config_fingerprint(path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.sort_unstable();
+    format!("{:016x}", fnv1a_hash(lines.join("\n").as_bytes()))
 }
 
 fn compute_dir_stat_fingerprint(dir: &Path) -> String {

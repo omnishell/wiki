@@ -257,6 +257,15 @@ fn parse_refs_and_marks(ctx: &WikiContext, s: &str) -> String {
                 out.push_str(&format!("<a href=\"#{}\">{}</a>", anc, anc));
                 continue;
             }
+        } else if let Some(rest) = clean_in.strip_prefix("author") {
+            if rest.starts_with(char::is_whitespace) {
+                let id = rest.trim();
+                if !id.is_empty() {
+                    out.push_str(pre);
+                    out.push_str(&render_author_link(ctx, id));
+                    continue;
+                }
+            }
         } else if let Some(colon) = clean_in.find(':') {
             let topic = &clean_in[..colon];
             if !topic.is_empty()
@@ -294,6 +303,18 @@ fn parse_refs_and_marks(ctx: &WikiContext, s: &str) -> String {
     }
     out.push_str(rem);
     out
+}
+
+fn render_author_link(ctx: &WikiContext, id: &str) -> String {
+    if let Some((name, url)) = ctx.omni.authors.get(id) {
+        format!(
+            "<a href=\"{}\">{}</a>",
+            html_escape(url).replace('"', "&quot;"),
+            html_escape(name)
+        )
+    } else {
+        format!("<span class=\"wiki-author-err\">{}</span>", html_escape(id))
+    }
 }
 
 fn parse_md_links(s: &str) -> String {
@@ -2239,5 +2260,52 @@ mod tests {
         let html = parse_inline_markdown(&ctx, "em $A$ e", false);
 
         assert_eq!(html, format!("em {} e", MATH));
+    }
+
+    #[test]
+    fn inline_author_renders_registered_author_link() {
+        let mut ctx = context_with_cached_math();
+        ctx.omni.authors.insert(
+            "alice".to_string(),
+            (
+                "Alice Doe".to_string(),
+                "https://example.com/alice".to_string(),
+            ),
+        );
+
+        let html = parse_inline_markdown(&ctx, "by {{ author alice }}.", false);
+
+        assert_eq!(
+            html,
+            "by <a href=\"https://example.com/alice\">Alice Doe</a>."
+        );
+    }
+
+    #[test]
+    fn inline_author_escapes_name_and_url() {
+        let mut ctx = context_with_cached_math();
+        ctx.omni.authors.insert(
+            "eve".to_string(),
+            (
+                "<Eve & Co>".to_string(),
+                "https://example.com/?a=1&b=\"2\"".to_string(),
+            ),
+        );
+
+        let html = parse_inline_markdown(&ctx, "{{ author eve }}", false);
+
+        assert_eq!(
+            html,
+            "<a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\">&lt;Eve &amp; Co&gt;</a>"
+        );
+    }
+
+    #[test]
+    fn inline_author_unknown_renders_error_span() {
+        let ctx = context_with_cached_math();
+
+        let html = parse_inline_markdown(&ctx, "{{ author bob }}", false);
+
+        assert_eq!(html, "<span class=\"wiki-author-err\">bob</span>");
     }
 }

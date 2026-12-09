@@ -10,7 +10,7 @@
 - **Rich Academic & Technical Markup**:
   - Inline (`$...$`) and display (`$$...$$`) LaTeX math compiled via `bin/latex`.
   - Structured blocks for definitions (`def`), ASCII tables (`table`), SVG diagrams (`diagram`), quotes (`quote`), code (`code`), TeX (`tex`), plain/preformatted text (`plain`, `pre`), collapsible content (`hide`), layout containers (`row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid`), and custom CSS blocks.
-  - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), and internal page links (`{{page:<slug>:<label>}}`).
+  - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), internal page links (`{{page:<slug>:<label>}}`), and author links (`{{ author <id> }}`).
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
 - **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
@@ -178,13 +178,15 @@ wiki block rm <block_name>
 
 ### Authors (`wiki author`)
 
-Register author metadata (`name` and `url`) referenced by `author: <id>` in page frontmatter:
+Register author metadata (`name` and `url`) referenced by `author: <id>` in page frontmatter or by `{{ author <id> }}` inside page content:
 
 ```bash
 wiki author ls
 wiki author new|set <author_id> -w|--wiki <wiki_name> -n|--name "<Full Name>" -u|--url "<https://...>"
 wiki author rm <author_id>
 ```
+
+Inside a `.wiki` or `.md` page, `{{ author <id> }}` renders `<a href="<url>"><name></a>` using the registered author's metadata. If the ID is not registered, a `wiki-author-err` span is emitted instead. In layout templates, `{{ author ... }}` and `{{ wiki.author }}` continue to render the current page's frontmatter author.
 
 ---
 
@@ -241,6 +243,7 @@ Any other key is available to templates as `{{ page.<key> }}` or `{{ wiki.frontm
 | `$$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$` | Display LaTeX math (or use a `tex` block for multi-line formulas) |
 | `[Link Text](other-page.md)` | Link (`.md` / `.markdown` extensions are automatically converted to `.html`) |
 | `{{page:notes.intro:Introduction}}` | Cross-link to wiki page slug `notes.intro` with label `Introduction` |
+| `{{ author <id> }}` | Link to a registered author, rendered as `<a href="<url>"><name></a>` |
 | `{{<topic>:<ref>:<label>}}` | External reference link configured via `wiki ref` |
 | `{{#thm-1}}` | Create named anchor `#thm-1` |
 | `{{=thm-1}}` | Link to `#thm-1`, displaying the anchor name as the link text |
@@ -390,7 +393,7 @@ Use `{{ include path=<path> }}` inside a layout (or inside another included HTML
 | `{{ wiki.search ... }}` / `{{ search ... }}` | Search UI. Args: `modal`, `page`, `placeholder`. |
 | `{{ wiki.settings ... }}` / `{{ settings ... }}` | Settings UI. Args: `label`, `icon`, `content_align`, `content_align_desc`, `button`, `themes_selector`, `themes_path`, `themes_desc`. |
 | `{{ wiki.help ... }}` / `{{ help ... }}` | Help UI. Args: `button`, `label`, `icon`, plus `key=description` rows. |
-| `{{ wiki.author ... }}` / `{{ author ... }}` | Author metadata. Arg: `prefix`. |
+| `{{ wiki.author ... }}` / `{{ author ... }}` | Page author metadata in layout templates. Arg: `prefix`. |
 | `{{ wiki.tags ... }}` / `{{ tags ... }}` | Tag list. Arg: `prefix`. |
 | `{{ wiki.thumb }}` | Page thumbnail figure. |
 | `{{ wiki.related ... }}` / `{{ related ... }}` | Related-pages listing. Arg: `title`, plus pages-listing filters. |
