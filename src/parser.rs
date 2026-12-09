@@ -259,10 +259,9 @@ fn parse_refs_and_marks(ctx: &WikiContext, s: &str) -> String {
             }
         } else if let Some(rest) = clean_in.strip_prefix("author") {
             if rest.starts_with(char::is_whitespace) {
-                let id = rest.trim();
-                if !id.is_empty() {
+                if let Some(link) = render_author_link(ctx, rest.trim()) {
                     out.push_str(pre);
-                    out.push_str(&render_author_link(ctx, id));
+                    out.push_str(&link);
                     continue;
                 }
             }
@@ -305,16 +304,60 @@ fn parse_refs_and_marks(ctx: &WikiContext, s: &str) -> String {
     out
 }
 
-fn render_author_link(ctx: &WikiContext, id: &str) -> String {
-    if let Some((name, url)) = ctx.omni.authors.get(id) {
-        format!(
-            "<a href=\"{}\">{}</a>",
-            html_escape(url).replace('"', "&quot;"),
-            html_escape(name)
-        )
-    } else {
-        format!("<span class=\"wiki-author-err\">{}</span>", html_escape(id))
+fn render_author_link(ctx: &WikiContext, args: &str) -> Option<String> {
+    let mut id = String::new();
+    let mut override_name = String::new();
+    let mut override_url = String::new();
+    let mut has_target = false;
+
+    for (k, v) in parse_kv_args(args) {
+        match k.as_str() {
+            "id" => {
+                id = v;
+                has_target = true;
+            }
+            "name" => {
+                override_name = v;
+                has_target = true;
+            }
+            "url" => override_url = v,
+            _ => {}
+        }
     }
+
+    if !has_target {
+        return None;
+    }
+
+    let (mut name, mut url) = (String::new(), String::new());
+    if !id.is_empty() {
+        if let Some((author_name, author_url)) = ctx.omni.authors.get(&id) {
+            name = author_name.clone();
+            url = author_url.clone();
+        }
+    }
+    if !override_name.is_empty() {
+        name = override_name;
+    }
+    if !override_url.is_empty() {
+        url = override_url;
+    }
+
+    if name.is_empty() {
+        if id.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "<span class=\"wiki-author-err\">{}</span>",
+            html_escape(&id)
+        ));
+    }
+
+    Some(format!(
+        "<a href=\"{}\">{}</a>",
+        html_escape(&url).replace('"', "&quot;"),
+        html_escape(&name)
+    ))
 }
 
 fn parse_md_links(s: &str) -> String {
@@ -2273,11 +2316,50 @@ mod tests {
             ),
         );
 
-        let html = parse_inline_markdown(&ctx, "by {{ author alice }}.", false);
+        let html = parse_inline_markdown(&ctx, "by {{ author id=alice }}.", false);
 
         assert_eq!(
             html,
             "by <a href=\"https://example.com/alice\">Alice Doe</a>."
+        );
+    }
+
+    #[test]
+    fn inline_author_overrides_registered_name_and_url() {
+        let mut ctx = context_with_cached_math();
+        ctx.omni.authors.insert(
+            "alice".to_string(),
+            (
+                "Alice Doe".to_string(),
+                "https://example.com/alice".to_string(),
+            ),
+        );
+
+        let html = parse_inline_markdown(
+            &ctx,
+            "{{ author id=alice name=\"Alice Smith\" url=\"https://example.org/a\" }}",
+            false,
+        );
+
+        assert_eq!(
+            html,
+            "<a href=\"https://example.org/a\">Alice Smith</a>"
+        );
+    }
+
+    #[test]
+    fn inline_author_accepts_unregistered_override_metadata() {
+        let ctx = context_with_cached_math();
+
+        let html = parse_inline_markdown(
+            &ctx,
+            "{{ author id=guest name=\"Guest User\" url=\"https://example.com/guest\" }}",
+            false,
+        );
+
+        assert_eq!(
+            html,
+            "<a href=\"https://example.com/guest\">Guest User</a>"
         );
     }
 
@@ -2292,7 +2374,7 @@ mod tests {
             ),
         );
 
-        let html = parse_inline_markdown(&ctx, "{{ author eve }}", false);
+        let html = parse_inline_markdown(&ctx, "{{ author id=eve }}", false);
 
         assert_eq!(
             html,
@@ -2304,7 +2386,7 @@ mod tests {
     fn inline_author_unknown_renders_error_span() {
         let ctx = context_with_cached_math();
 
-        let html = parse_inline_markdown(&ctx, "{{ author bob }}", false);
+        let html = parse_inline_markdown(&ctx, "{{ author id=bob }}", false);
 
         assert_eq!(html, "<span class=\"wiki-author-err\">bob</span>");
     }

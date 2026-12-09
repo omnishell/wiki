@@ -38,7 +38,7 @@ ANCHORS & CROSS-REFERENCES
 * Link to Anchor: `{{=marker_name}}`
 * Topic Link    : `{{<topic>:<ref>}}` (Displays the ref name as the text link).
 * Custom Label  : `{{<topic>:<ref>:<label>}}` (Displays the custom label as the text link).
-* Author Link   : `{{ author <id> }}` (Displays `<a href="<url>"><name></a>` from `wiki author new`).
+* Author Link   : `{{ author id=<id> }}` (Displays `<a href="<url>"><name></a>` from `wiki author new`; `name=`/`url=` override).
 
 SPECIAL PLACEHOLDERS
 --------------------

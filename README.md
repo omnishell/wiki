@@ -10,7 +10,7 @@
 - **Rich Academic & Technical Markup**:
   - Inline (`$...$`) and display (`$$...$$`) LaTeX math compiled via `bin/latex`.
   - Structured blocks for definitions (`def`), ASCII tables (`table`), SVG diagrams (`diagram`), quotes (`quote`), code (`code`), TeX (`tex`), plain/preformatted text (`plain`, `pre`), collapsible content (`hide`), layout containers (`row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid`), and custom CSS blocks.
-  - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), internal page links (`{{page:<slug>:<label>}}`), and author links (`{{ author <id> }}`).
+  - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), internal page links (`{{page:<slug>:<label>}}`), and author links (`{{ author id=<id> }}`).
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
 - **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
@@ -178,7 +178,7 @@ wiki block rm <block_name>
 
 ### Authors (`wiki author`)
 
-Register author metadata (`name` and `url`) referenced by `author: <id>` in page frontmatter or by `{{ author <id> }}` inside page content:
+Register author metadata (`name` and `url`) referenced by `author: <id>` in page frontmatter or by `{{ author id=<id> }}` inside page content:
 
 ```bash
 wiki author ls
@@ -186,7 +186,14 @@ wiki author new|set <author_id> -w|--wiki <wiki_name> -n|--name "<Full Name>" -u
 wiki author rm <author_id>
 ```
 
-Inside a `.wiki` or `.md` page, `{{ author <id> }}` renders `<a href="<url>"><name></a>` using the registered author's metadata. If the ID is not registered, a `wiki-author-err` span is emitted instead. In layout templates, `{{ author ... }}` and `{{ wiki.author }}` continue to render the current page's frontmatter author.
+Inside a `.wiki` or `.md` page, `{{ author id=<id> }}` renders `<a href="<url>"><name></a>` using the registered author's metadata. The `name` and `url` attributes override the registered values and can also define an author inline when the ID is not registered:
+
+```wiki
+{{ author id=alice }}
+{{ author id=alice name="Alice Smith" url="https://example.com/alice" }}
+```
+
+If only an unregistered `id` is given, a `wiki-author-err` span is emitted instead. In layout templates, `{{ author ... }}` and `{{ wiki.author }}` continue to render the current page's frontmatter author.
 
 ---
 
@@ -243,7 +250,7 @@ Any other key is available to templates as `{{ page.<key> }}` or `{{ wiki.frontm
 | `$$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$` | Display LaTeX math (or use a `tex` block for multi-line formulas) |
 | `[Link Text](other-page.md)` | Link (`.md` / `.markdown` extensions are automatically converted to `.html`) |
 | `{{page:notes.intro:Introduction}}` | Cross-link to wiki page slug `notes.intro` with label `Introduction` |
-| `{{ author <id> }}` | Link to a registered author, rendered as `<a href="<url>"><name></a>` |
+| `{{ author id=<id> }}` | Link to a registered author, rendered as `<a href="<url>"><name></a>`; optional `name=`/`url=` override the registered values |
 | `{{<topic>:<ref>:<label>}}` | External reference link configured via `wiki ref` |
 | `{{#thm-1}}` | Create named anchor `#thm-1` |
 | `{{=thm-1}}` | Link to `#thm-1`, displaying the anchor name as the link text |
