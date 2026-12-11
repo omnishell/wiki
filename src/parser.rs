@@ -2248,6 +2248,7 @@ mod tests {
                 target_page: String::new(),
                 jobs: 1,
                 force_rebuild: false,
+                minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),
                 build_date_iso: String::new(),

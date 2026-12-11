@@ -6,7 +6,8 @@
 
 ## Key Features
 
-- **Incremental & Parallel Builds (`wiki build`)**: Tracks page source fingerprints (mtime, size, and content hash), template tree fingerprints, and static/asset fingerprints in the cache directory (`.cache/` inside the output directory by default). Only changed pages are re-rendered, across configurable parallel worker jobs (`-j|--jobs`). A single page can be compiled on the fly with `wiki build <wiki>.<page>`.
+- **Incremental & Parallel Builds (`wiki build`)**: Tracks page source fingerprints (mtime, size, and content hash), a content dependency graph (menus, listings, block listings, references), template tree fingerprints, and static/asset fingerprints in the cache directory (`.cache/` inside the output directory by default). Only changed pages and their dependents are re-rendered, across configurable parallel worker jobs (`-j|--jobs`). A single page can be compiled on the fly with `wiki build <wiki>.<page>`.
+- **HTML Minification**: Generated HTML is minified by default while preserving whitespace-sensitive content such as `pre`, `code`, `script`, `style`, `textarea`, `svg`, and `math`. Use `--no-minify` to keep the generated HTML readable for debugging.
 - **Rich Academic & Technical Markup**:
   - Inline (`$...$`) and display (`$$...$$`) LaTeX math compiled via `bin/latex`.
   - Structured blocks for definitions (`def`), ASCII tables (`table`), SVG diagrams (`diagram`), quotes (`quote`), code (`code`), TeX (`tex`), plain/preformatted text (`plain`, `pre`), collapsible content (`hide`), layout containers (`row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid`), and custom CSS blocks.
@@ -88,6 +89,9 @@ wiki build <wiki_name> [-j|--jobs <N>]
 # Force a full rebuild ignoring cache
 wiki build <wiki_name> --rebuild
 
+# Keep the generated HTML unminified (useful for debugging)
+wiki build <wiki_name> --no-minify
+
 # Build a single page within a wiki (e.g., content/math/algebra.md -> mywiki.math.algebra)
 wiki build <wiki_name>.<page_slug>
 
@@ -122,6 +126,26 @@ During each build, the files referenced by the `css` and `js` arguments of `{{ w
 - JS static `import`/`export ... from` dependencies are resolved recursively and bundled with a small module runtime; dynamic `import()` calls are left untouched.
 - The generated HTML links to the bundle instead of the original entry files. If an entry cannot be resolved or uses unsupported module syntax, the original links are kept as a fallback.
 - Bundles are regenerated when their source files change. Original static files remain available under `_static/` for dynamic imports or direct links.
+
+### HTML Minification
+
+Each rendered page is minified before it is written to the output directory:
+
+- Whitespace runs outside whitespace-sensitive elements are collapsed.
+- HTML comments are removed, except conditional and SSI comments.
+- `pre`, `code`, `script`, `style`, `textarea`, `svg`, and `math` content is preserved verbatim.
+- Minification is enabled by default. Pass `--no-minify` to `wiki build` or the builder to disable it.
+
+### Content Dependency Graph
+
+The incremental build records how each page depends on other content:
+
+- `{{ wiki.menu }}`, `{{ wiki.breadcrumb }}`, and `{{ wiki.featured }}` invalidate pages when page hierarchy, titles, or weights change.
+- `{{ list.pages }}`, `{{ count.pages }}`, and `{{ wiki.related }}` invalidate pages when page metadata changes.
+- Scoped block listings and counts such as `{{ list.block.def root=... }}` invalidation is limited to changes inside their scope.
+- Cross-references such as `{{def:...}}`, `{{page:...}}`, and `{{topic:ref:label}}` invalidate pages when the reference map changes.
+
+The graph is stored in `rust_deps.cache` inside the cache directory. Deleting that file forces dependency metadata to be rebuilt on the next build.
 
 ---
 
@@ -446,7 +470,7 @@ The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is a
 - `defs.json` contains definition URLs and dependency/reverse-dependency relationships.
 - `sitemap.xml` is generated when the wiki has a `domain` configured.
 - `_static/` mirrors the static directory; `_assets/` mirrors the assets directory and may contain generated WebP files.
-- The cache directory (by default `<dist>/.cache/`) stores per-page metadata and search-index fragments used by incremental builds. Use `--rebuild` to ignore it, or `-C|--cache <dir>` to place it elsewhere.
+- The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, and the content dependency graph (`rust_deps.cache`) used by incremental builds. Use `--rebuild` to ignore it, or `-C|--cache <dir>` to place it elsewhere.
 
 ---
 

@@ -1,6 +1,8 @@
 mod blocks;
 mod bundle;
+mod deps;
 mod diagram;
+mod minify;
 mod model;
 mod parser;
 mod template;
@@ -208,27 +210,7 @@ fn main() {
         .filter(|k| !found_paths.contains(*k))
         .count();
 
-    // 4. Instantaneous short-circuit if nothing changed!
-    if !force_rebuild
-        && dirty_count == 0
-        && deleted_count == 0
-        && cfg.target_page.is_empty()
-        && cfg.build_dir.join("index.json").is_file()
-        && cfg.build_dir.join("defs.json").is_file()
-    {
-        eprintln!(
-            "wiki:success: Wiki '{}' is up to date (no changes detected).",
-            cfg.wiki_name
-        );
-        return;
-    }
-
-    // 5. Sync & convert WebP assets only if assets changed (skip on single-page build)
-    if cfg.target_page.is_empty() {
-        sync_assets_if_needed(&cfg, force_rebuild);
-    }
-
-    // 6. Compute directory hierarchy & best pages
+    // 4. Compute directory hierarchy & best pages
     let mut page_weights_map: HashMap<String, String> = dir_weights.clone();
     for (slug, pm) in &page_meta {
         if !page_weights_map.contains_key(slug) || pm.weight != "9999999" {
@@ -275,10 +257,66 @@ fn main() {
         Some(&dir_weights),
     );
 
-    // 7. Build SEARCH_CONFIG JS
+    // 5. Build the content dependency graph before deciding what to render.
+    let meta_sigs: HashMap<String, u64> = page_meta
+        .iter()
+        .map(|(slug, pm)| (slug.clone(), deps::page_meta_signature(pm)))
+        .collect();
+    let hierarchy_sig = deps::hierarchy_signature(
+        &pages,
+        &page_meta,
+        &dir_weights,
+        &is_dir_page,
+        &dir_best_page,
+        &sorted_pages_leaf_first,
+    );
+    let listing_sig = deps::listing_signature(&page_meta, &dir_weights);
+    let refs_sig = deps::refs_signature(&refs);
+    let deps_cache_path = cfg.cache_dir.join("rust_deps.cache");
+    let previous_deps = if force_rebuild {
+        deps::DepCache::default()
+    } else {
+        deps::DepCache::load(&deps_cache_path)
+    };
+    let dep_dirty = if force_rebuild {
+        HashSet::new()
+    } else {
+        deps::dependent_dirty_pages(
+            &previous_deps,
+            &page_meta,
+            &meta_sigs,
+            hierarchy_sig,
+            listing_sig,
+            refs_sig,
+            &cfg.source_dir,
+        )
+    };
+
+    // 6. Instantaneous short-circuit if nothing changed!
+    if !force_rebuild
+        && dirty_count == 0
+        && deleted_count == 0
+        && dep_dirty.is_empty()
+        && cfg.target_page.is_empty()
+        && cfg.build_dir.join("index.json").is_file()
+        && cfg.build_dir.join("defs.json").is_file()
+    {
+        eprintln!(
+            "wiki:success: Wiki '{}' is up to date (no changes detected).",
+            cfg.wiki_name
+        );
+        return;
+    }
+
+    // 7. Sync & convert WebP assets only if assets changed (skip on single-page build)
+    if cfg.target_page.is_empty() {
+        sync_assets_if_needed(&cfg, force_rebuild);
+    }
+
+    // 8. Build SEARCH_CONFIG JS
     let search_js = format_search_config_js(&search_block_types, &block_title_keys);
 
-    // 8. Determine targets to render
+    // 9. Determine targets to render
     let build_targets: Vec<String> = if !cfg.target_page.is_empty() {
         if page_meta.contains_key(&cfg.target_page) {
             vec![cfg.target_page.clone()]
@@ -296,6 +334,7 @@ fn main() {
             force_rebuild
                 || !cfg.target_page.is_empty()
                 || page_meta.get(*p).map(|m| m.dirty).unwrap_or(true)
+                || dep_dirty.contains(*p)
         })
         .cloned()
         .collect();
@@ -383,6 +422,66 @@ fn main() {
 
     // Save updated metadata cache
     save_meta_cache(&meta_cache_path, &ctx);
+
+    // Save the content dependency graph. A single-page build updates only the
+    // rendered page entry and keeps the previous global signatures, so the next
+    // full build still detects and rebuilds its dependents.
+    {
+        let outputs = rendered_outputs.lock().unwrap();
+        let mut next_pages = previous_deps.pages.clone();
+        let current_pages: HashSet<&str> = ctx.page_meta.keys().map(|s| s.as_str()).collect();
+        next_pages.retain(|slug, _| current_pages.contains(slug.as_str()));
+        for slug in &ctx.pages {
+            if !next_pages.contains_key(slug) {
+                if let Some(sig) = meta_sigs.get(slug) {
+                    next_pages.insert(
+                        slug.clone(),
+                        deps::PageDep {
+                            meta_sig: *sig,
+                            flags: 0,
+                            scope_sig: 0,
+                            scopes: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        for out in outputs.iter() {
+            if let Some(sig) = meta_sigs.get(&out.slug) {
+                next_pages.insert(
+                    out.slug.clone(),
+                    deps::PageDep {
+                        meta_sig: *sig,
+                        flags: out.deps,
+                        scope_sig: out.scope_sig,
+                        scopes: out.scopes.clone(),
+                    },
+                );
+            }
+        }
+
+        let is_full_build = ctx.cfg.target_page.is_empty();
+        let cache = deps::DepCache {
+            complete: is_full_build || previous_deps.complete,
+            hierarchy_sig: if is_full_build {
+                hierarchy_sig
+            } else {
+                previous_deps.hierarchy_sig
+            },
+            listing_sig: if is_full_build {
+                listing_sig
+            } else {
+                previous_deps.listing_sig
+            },
+            refs_sig: if is_full_build {
+                refs_sig
+            } else {
+                previous_deps.refs_sig
+            },
+            pages: next_pages,
+        };
+        cache.save(&deps_cache_path);
+    }
 
     // If single-page build, we're done!
     if !ctx.cfg.target_page.is_empty() {
@@ -496,7 +595,12 @@ fn render_single_page(
         }
     }
 
-    let final_html = render_template(&state, tmpl_path, raw_layout, &body_html);
+    let rendered = render_template(&state, tmpl_path, raw_layout, &body_html, &raw_content);
+    let final_html = if ctx.cfg.minify_html {
+        minify::minify_html(&rendered.html)
+    } else {
+        rendered.html
+    };
     let out_path = ctx
         .cfg
         .build_dir
@@ -511,6 +615,9 @@ fn render_single_page(
         slug: pagename.to_string(),
         search_entries: state.search_index_map,
         title_keys: state.page_title_keys,
+        deps: rendered.flags,
+        scope_sig: rendered.scope_sig,
+        scopes: rendered.scopes,
     })
 }
 
@@ -1376,6 +1483,7 @@ fn parse_cli() -> Config {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut force_rebuild = false;
+    let mut minify_html = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -1428,6 +1536,14 @@ fn parse_cli() -> Config {
                 force_rebuild = true;
                 i += 1;
             }
+            "--minify" => {
+                minify_html = true;
+                i += 1;
+            }
+            "--no-minify" => {
+                minify_html = false;
+                i += 1;
+            }
             "--config" if i + 1 < args.len() => {
                 i += 2;
             }
@@ -1456,6 +1572,7 @@ fn parse_cli() -> Config {
         target_page,
         jobs,
         force_rebuild,
+        minify_html,
         build_year,
         build_now,
         build_date_iso,

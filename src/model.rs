@@ -20,6 +20,7 @@ pub struct Config {
     pub target_page: String,
     pub jobs: usize,
     pub force_rebuild: bool,
+    pub minify_html: bool,
     pub build_year: String,
     pub build_now: String,
     pub build_date_iso: String,
@@ -82,6 +83,9 @@ pub struct PageRenderOutput {
     pub slug: String,
     pub search_entries: BTreeMap<String, String>,
     pub title_keys: HashMap<String, String>,
+    pub deps: u8,
+    pub scope_sig: u64,
+    pub scopes: Vec<String>,
 }
 
 pub struct RenderState<'a> {

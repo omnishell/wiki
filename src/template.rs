@@ -1281,12 +1281,20 @@ fn expand_includes(
     out
 }
 
+pub struct RenderedTemplate {
+    pub html: String,
+    pub flags: u8,
+    pub scope_sig: u64,
+    pub scopes: Vec<String>,
+}
+
 pub fn render_template(
     state: &RenderState,
     template_path: &Path,
     raw_layout: &str,
     body_content: &str,
-) -> String {
+    raw_content: &str,
+) -> RenderedTemplate {
     let mut include_stack: Vec<PathBuf> = Vec::new();
     if let Ok(canonical) = fs::canonicalize(template_path) {
         include_stack.push(canonical);
@@ -1356,6 +1364,19 @@ pub fn render_template(
             }
         }
     }
+
+    let detected = crate::deps::detect_page_deps(
+        raw_content,
+        &raw_layout,
+        p_menu,
+        p_breadcrumb,
+        p_featured,
+    );
+    let scope_sig = crate::deps::scope_signature(
+        &detected.scopes,
+        &state.ctx.page_meta,
+        &state.ctx.cfg.source_dir,
+    );
 
     let mut rendered = format!("{}\n", layout_out.join("\n"));
 
@@ -1457,7 +1478,12 @@ pub fn render_template(
     if !state.ctx.search_js.is_empty() {
         rendered = rendered.replace("%%WIKI_SEARCH_CONFIG%%", &state.ctx.search_js);
     }
-    rendered
+    RenderedTemplate {
+        html: rendered,
+        flags: detected.flags,
+        scope_sig,
+        scopes: detected.scopes,
+    }
 }
 
 fn parse_if_in_and_not_eq(inner: &str) -> Option<(String, String)> {
@@ -1650,6 +1676,7 @@ mod tests {
                 target_page: String::new(),
                 jobs: 1,
                 force_rebuild: false,
+                minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),
                 build_date_iso: String::new(),
