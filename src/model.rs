@@ -183,29 +183,69 @@ pub fn parse_kv_args(s: &str) -> Vec<(String, String)> {
     let n = bytes.len();
     let mut i = 0;
     while i < n {
-        while i < n && bytes[i].is_ascii_whitespace() {
+        while i < n && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
         if i >= n {
             break;
         }
         let k_start = i;
-        while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+        while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b',' {
             i += 1;
         }
         if i >= n || bytes[i] != b'=' {
-            while i < n && !bytes[i].is_ascii_whitespace() {
+            while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
                 i += 1;
             }
             continue;
         }
         let key = s[k_start..i].to_string();
         i += 1; // skip '='
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
         if i >= n {
             out.push((key, String::new()));
             break;
         }
-        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let val = if bytes[i] == b'[' {
+            // Bracketed list: keep the brackets so callers can tell a list from a
+            // scalar value that happens to contain commas.
+            let start = i;
+            let mut depth = 1i32;
+            let mut quote: Option<u8> = None;
+            i += 1;
+            while i < n {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            s[start..i].to_string()
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
             let q = bytes[i];
             i += 1;
             let v_start = i;
@@ -220,13 +260,91 @@ pub fn parse_kv_args(s: &str) -> Vec<(String, String)> {
         } else {
             let v_start = i;
             while i < n && !bytes[i].is_ascii_whitespace() {
+                // A comma only separates arguments when it is followed by
+                // another `key=`. This keeps legacy values such as
+                // `css=a.css,b.css` intact.
+                if bytes[i] == b',' && comma_starts_next_arg(bytes, i + 1) {
+                    break;
+                }
                 i += 1;
             }
-            s[v_start..i].to_string()
+            s[v_start..i].trim_end_matches(',').to_string()
         };
         out.push((key, val));
     }
     out
+}
+
+fn comma_starts_next_arg(bytes: &[u8], mut i: usize) -> bool {
+    let n = bytes.len();
+    while i < n && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let key_start = i;
+    while i < n
+        && !bytes[i].is_ascii_whitespace()
+        && bytes[i] != b'='
+        && bytes[i] != b','
+        && bytes[i] != b']'
+    {
+        i += 1;
+    }
+    i > key_start && i < n && bytes[i] == b'='
+}
+
+/// Parses a bracketed list value such as `[a, "b, c", page.d]`.
+/// Returns `None` when `value` is not a bracketed list.
+pub fn parse_list_value(value: &str) -> Option<Vec<String>> {
+    let t = value.trim();
+    if t.len() < 2 || !t.starts_with('[') || !t.ends_with(']') {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            if c == q {
+                quote = None;
+                continue;
+            }
+            cur.push(c);
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ']' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                let item = cur.trim();
+                if !item.is_empty() {
+                    items.push(item.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    let item = cur.trim();
+    if !item.is_empty() {
+        items.push(item.to_string());
+    }
+    Some(items)
 }
 
 pub fn glob_match(pattern: &str, text: &str) -> bool {
@@ -933,5 +1051,70 @@ mod tests {
         let html = render_latex_expr(wiki_dir, "A", true).unwrap();
 
         assert!(html.ends_with("</svg></span>"));
+    }
+
+    #[test]
+    fn parse_kv_args_reads_bracketed_lists_and_commas() {
+        let args = parse_kv_args(
+            r#"title=[page.name, "<some text>"], desc=[page.desc, "fallback"], css=[a.css, b.css], js=[x.js]"#,
+        );
+
+        assert_eq!(
+            args,
+            vec![
+                (
+                    "title".to_string(),
+                    r#"[page.name, "<some text>"]"#.to_string()
+                ),
+                (
+                    "desc".to_string(),
+                    r#"[page.desc, "fallback"]"#.to_string()
+                ),
+                ("css".to_string(), "[a.css, b.css]".to_string()),
+                ("js".to_string(), "[x.js]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_kv_args_keeps_legacy_comma_separated_values() {
+        let args = parse_kv_args("css=a.css,b.css title=x");
+
+        assert_eq!(
+            args,
+            vec![
+                ("css".to_string(), "a.css,b.css".to_string()),
+                ("title".to_string(), "x".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_kv_args_separates_arguments_without_spaces() {
+        let args = parse_kv_args("title=x,desc=y,css=[a.css,b.css]");
+
+        assert_eq!(
+            args,
+            vec![
+                ("title".to_string(), "x".to_string()),
+                ("desc".to_string(), "y".to_string()),
+                ("css".to_string(), "[a.css,b.css]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_list_value_strips_quotes_and_keeps_commas_inside_items() {
+        let items = parse_list_value(r#"[page.name, "some, text", 'other']"#);
+
+        assert_eq!(
+            items,
+            Some(vec![
+                "page.name".to_string(),
+                "some, text".to_string(),
+                "other".to_string(),
+            ])
+        );
+        assert_eq!(parse_list_value("plain.css"), None);
     }
 }

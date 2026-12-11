@@ -1,4 +1,4 @@
-use crate::model::{fnv1a_hash, parse_kv_args, Config, OmniEnv};
+use crate::model::{fnv1a_hash, parse_kv_args, parse_list_value, Config, OmniEnv};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,30 @@ fn is_external_url(url: &str) -> bool {
         || lower.starts_with("data:")
         || lower.starts_with("mailto:")
         || lower.starts_with("javascript:")
+}
+
+/// Keeps only the references that can actually be included: external URLs are
+/// always kept, local paths only when the file can be resolved.
+pub fn filter_existing_refs(cfg: &Config, items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if is_external_url(item) || resolve_static_file(cfg, item).is_some() {
+            if !out.iter().any(|existing| existing == item) {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns the list items for an argument that may be either a bracketed list
+/// or a legacy comma-separated string.
+pub fn ref_items(value: &str) -> Vec<String> {
+    parse_list_value(value).unwrap_or_else(|| split_refs(value))
 }
 
 fn clean_url(url: &str) -> &str {
@@ -127,7 +151,12 @@ fn head_args(inner: &str) -> Option<&str> {
     }
 }
 
-fn scan_template_heads(text: &str, css_sets: &mut HashSet<String>, js_sets: &mut HashSet<String>) {
+fn scan_template_heads(
+    cfg: &Config,
+    text: &str,
+    css_sets: &mut HashSet<String>,
+    js_sets: &mut HashSet<String>,
+) {
     let mut rem = text;
     while let Some(i1) = rem.find("{{") {
         let rest = &rem[i1 + 2..];
@@ -137,7 +166,7 @@ fn scan_template_heads(text: &str, css_sets: &mut HashSet<String>, js_sets: &mut
         let inner = rest[..i2].trim();
         if let Some(args) = head_args(inner) {
             for (k, v) in parse_kv_args(args) {
-                let items = split_refs(&v);
+                let items = filter_existing_refs(cfg, &ref_items(&v));
                 if items.is_empty() {
                     continue;
                 }
@@ -191,7 +220,7 @@ pub fn prepare_bundles(cfg: &Config, omni: &OmniEnv) -> Bundles {
 
     for tf in template_files(cfg, omni) {
         if let Ok(text) = fs::read_to_string(&tf) {
-            scan_template_heads(&text, &mut css_sets, &mut js_sets);
+            scan_template_heads(cfg, &text, &mut css_sets, &mut js_sets);
         }
     }
 

@@ -367,6 +367,22 @@ A layout is a normal HTML file; the page content is inserted where it contains `
 </html>
 ```
 
+`wiki.head` arguments can also be bracketed lists, which is useful for per-page fallbacks:
+
+```html
+<head>
+{{ wiki.head
+   title=[page.name, "My Wiki"],
+   desc=[page.desc, "Default site description"],
+   thumb=[page.thumb, "default-thumb.webp"],
+   css=[page.css, "/_static/style.css"],
+   js=[page.js, "/_static/app.js"]
+}}
+</head>
+```
+
+For `title`, `desc`, and `thumb`, the first non-empty item is used. For `css` and `js`, all items whose local files exist (or that are external URLs) are included.
+
 #### HTML Includes
 
 Use `{{ include path=<path> }}` inside a layout (or inside another included HTML file) to insert the contents of an HTML file:
@@ -393,7 +409,7 @@ Use `{{ include path=<path> }}` inside a layout (or inside another included HTML
 | `{{ page.<key> }}` | Any frontmatter/globals key. |
 | `{{ wiki.frontmatter.<key> }}` | Alternative form for frontmatter/globals keys. |
 | `{{ toc }}` | Table of contents; place on its own line in page content. |
-| `{{ wiki.head ... }}` / `{{ head ... }}` | `<head>` boilerplate. Args: `title`, `css`, `js`, `thumb`. Local `css`/`js` files are bundled and minified automatically. |
+| `{{ wiki.head ... }}` / `{{ head ... }}` | `<head>` boilerplate. Args: `title`, `desc`, `css`, `js`, `thumb`. Each argument accepts a single value or a bracketed list. `title`, `desc`, and `thumb` use the first non-empty item; `css` and `js` include every existing path. Local `css`/`js` files are bundled and minified automatically. |
 | `{{ wiki.menu ... }}` / `{{ menu ... }}` | Navigation tree. Args: `root`, `depth`, `type`, `root_label`, `page_label`, `exclude`, `closed`, `open_current`, `collapsible`. |
 | `{{ wiki.breadcrumb ... }}` / `{{ breadcrumb ... }}` | Breadcrumb trail. Args: `root_label`, `page_label`/`label`, `sep`. |
 | `{{ wiki.featured }}` | Featured/top-level pages menu. |

@@ -1,5 +1,5 @@
-use crate::bundle::{bundle_key, split_refs};
-use crate::model::{glob_match, parse_kv_args, RenderState, WikiContext};
+use crate::bundle::{bundle_key, filter_existing_refs, ref_items};
+use crate::model::{glob_match, parse_kv_args, parse_list_value, RenderState, WikiContext};
 use crate::parser::listing_pages;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -466,21 +466,77 @@ pub fn partial_breadcrumb(ctx: &WikiContext, pagename: &str, args: &str) -> Stri
     out
 }
 
+fn head_value(state: &RenderState, value: &str) -> String {
+    let value = value.trim();
+    match value {
+        "page.name" => state.pagename.clone(),
+        "page.title" => state
+            .ctx
+            .page_meta
+            .get(&state.pagename)
+            .map(|m| {
+                if m.title.is_empty() {
+                    state.pagename.clone()
+                } else {
+                    m.title.clone()
+                }
+            })
+            .unwrap_or_else(|| state.pagename.clone()),
+        _ => {
+            if let Some(suffix) = value.strip_prefix("page.") {
+                state
+                    .page_vars
+                    .get(&format!("page.{}", suffix))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                value.to_string()
+            }
+        }
+    }
+}
+
 pub fn partial_head(state: &RenderState, args: &str) -> String {
     let mut h_title = String::new();
-    let mut h_css = String::new();
-    let mut h_js = String::new();
+    let mut h_desc = String::new();
     let mut h_thumb = String::new();
+    let mut css_items: Vec<String> = Vec::new();
+    let mut js_items: Vec<String> = Vec::new();
 
-    for (k, mut val) in parse_kv_args(args) {
-        if val.starts_with("page.") {
-            val = state.page_vars.get(&val).cloned().unwrap_or_default();
-        }
+    for (k, val) in parse_kv_args(args) {
         match k.as_str() {
-            "title" => h_title = val,
-            "css" => h_css = val,
-            "js" => h_js = val,
-            "thumb" => h_thumb = val,
+            "title" | "desc" | "thumb" => {
+                let items = parse_list_value(&val).unwrap_or_else(|| vec![val.clone()]);
+                let value = items
+                    .iter()
+                    .map(|item| head_value(state, item))
+                    .find(|item| !item.is_empty())
+                    .unwrap_or_default();
+                match k.as_str() {
+                    "title" => h_title = value,
+                    "desc" => h_desc = value,
+                    "thumb" => h_thumb = value,
+                    _ => {}
+                }
+            }
+            "css" | "js" => {
+                let mut resolved_items: Vec<String> = Vec::new();
+                for item in ref_items(&val) {
+                    let resolved = head_value(state, &item);
+                    if item.trim().starts_with("page.") {
+                        // A page variable may itself hold a comma-separated list.
+                        resolved_items.extend(ref_items(&resolved));
+                    } else {
+                        resolved_items.push(resolved);
+                    }
+                }
+                let items = filter_existing_refs(&state.ctx.cfg, &resolved_items);
+                if k == "css" {
+                    css_items.extend(items);
+                } else {
+                    js_items.extend(items);
+                }
+            }
             _ => {}
         }
     }
@@ -497,8 +553,13 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
         "<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>{}</title>\n",
         h_title
     );
+    if !h_desc.is_empty() {
+        out.push_str(&format!(
+            "<meta name=\"description\" content=\"{}\">\n",
+            h_desc
+        ));
+    }
 
-    let css_items = split_refs(&h_css);
     let css_bundle = if css_items.is_empty() {
         None
     } else {
@@ -518,18 +579,15 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
     out.push_str("<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/_static/favicon/apple-touch-icon.png\">\n");
     out.push_str("<meta name=\"apple-mobile-web-app-title\" content=\"ximenesyuri\">\n");
     out.push_str("<link rel=\"manifest\" href=\"/_static/favicon/site.webmanifest\">\n");
-    let js_items = split_refs(&h_js);
-    let js_src = if js_items.is_empty() {
-        h_js.as_str()
+    if js_items.is_empty() {
+        out.push_str("<script type=\"module\" src=\"\"></script>\n");
+    } else if let Some(bundle) = state.ctx.js_bundles.get(&bundle_key(&js_items)) {
+        out.push_str(&format!("<script type=\"module\" src=\"{}\"></script>\n", bundle));
     } else {
-        state
-            .ctx
-            .js_bundles
-            .get(&bundle_key(&js_items))
-            .map(|s| s.as_str())
-            .unwrap_or(h_js.as_str())
-    };
-    out.push_str(&format!("<script type=\"module\" src=\"{}\"></script>\n", js_src));
+        for item in &js_items {
+            out.push_str(&format!("<script type=\"module\" src=\"{}\"></script>\n", item));
+        }
+    }
 
     if !h_thumb.is_empty() {
         out.push_str(&format!("<meta property=\"og:title\" content=\"{}\">\n", h_title));
@@ -1342,4 +1400,86 @@ where
     }
     out.push_str(rem);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Config, OmniEnv, RenderState, WikiContext};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::RwLock;
+
+    fn head_state<'a>(ctx: &'a WikiContext, page_vars: HashMap<String, String>) -> RenderState<'a> {
+        RenderState {
+            ctx,
+            pagename: "notes.intro".to_string(),
+            file_path: PathBuf::new(),
+            current_dir: "notes".to_string(),
+            page_vars,
+            toc_html: String::new(),
+            page_table_count: 0,
+            page_diagram_count: 0,
+            search_index_map: Default::default(),
+            list_html_map: HashMap::new(),
+            page_title_keys: HashMap::new(),
+        }
+    }
+
+    fn empty_context() -> WikiContext {
+        WikiContext {
+            cfg: Config {
+                wiki_name: String::new(),
+                wiki_env: String::new(),
+                wiki_dir: PathBuf::new(),
+                source_dir: PathBuf::new(),
+                build_dir: PathBuf::new(),
+                template_dir: PathBuf::new(),
+                static_dir: PathBuf::new(),
+                assets_dir: PathBuf::new(),
+                cache_dir: PathBuf::new(),
+                domain: String::new(),
+                target_page: String::new(),
+                jobs: 1,
+                force_rebuild: false,
+                build_year: String::new(),
+                build_now: String::new(),
+                build_date_iso: String::new(),
+            },
+            omni: OmniEnv::default(),
+            pages: Vec::new(),
+            global_pages: Vec::new(),
+            nested_pages: Vec::new(),
+            sorted_pages_leaf_first: Vec::new(),
+            page_meta: HashMap::new(),
+            dir_weights: HashMap::new(),
+            is_dir_page: HashSet::new(),
+            dir_best_page: HashMap::new(),
+            refs: HashMap::new(),
+            latex_cache: RwLock::new(HashMap::new()),
+            layout_cache: HashMap::new(),
+            css_bundles: HashMap::new(),
+            js_bundles: HashMap::new(),
+            wiki_menu_html: String::new(),
+            wiki_featured_html: String::new(),
+            search_js: String::new(),
+        }
+    }
+
+    #[test]
+    fn head_uses_first_non_empty_list_item() {
+        let ctx = empty_context();
+        let mut vars = HashMap::new();
+        vars.insert("page.desc".to_string(), String::new());
+        vars.insert("page.thumb".to_string(), "thumb.png".to_string());
+        let state = head_state(&ctx, vars);
+
+        let html = partial_head(
+            &state,
+            r#"title=[page.name, "Fallback"], desc=[page.desc, "Description"], thumb=[page.thumb, "other.png"]"#,
+        );
+
+        assert!(html.contains("<title>notes.intro</title>"));
+        assert!(html.contains("<meta name=\"description\" content=\"Description\">"));
+        assert!(html.contains("/_assets/thumb.png"));
+    }
 }
