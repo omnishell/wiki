@@ -20,6 +20,7 @@ pub struct Config {
     pub target_page: String,
     pub jobs: usize,
     pub force_rebuild: bool,
+    pub clean_output: bool,
     pub minify_html: bool,
     pub build_year: String,
     pub build_now: String,
@@ -86,6 +87,14 @@ pub struct PageRenderOutput {
     pub deps: u8,
     pub scope_sig: u64,
     pub scopes: Vec<String>,
+    pub defs: Vec<DefRecord>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DefRecord {
+    pub ref_key: String,
+    pub url: String,
+    pub related: String,
 }
 
 pub struct RenderState<'a> {
@@ -100,6 +109,7 @@ pub struct RenderState<'a> {
     pub search_index_map: BTreeMap<String, String>,
     pub list_html_map: HashMap<String, String>,
     pub page_title_keys: HashMap<String, String>,
+    pub defs: Vec<DefRecord>,
 }
 
 pub fn slugify(input: &str) -> String {

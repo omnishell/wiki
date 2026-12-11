@@ -1,10 +1,11 @@
 use crate::diagram::render_diagram;
 use crate::model::{
     char_len, get_or_render_latex, get_style_attr, html_escape, json_escape, resolve_wiki_ref,
-    slugify, strip_quotes, RenderState,
+    slugify, strip_quotes, DefRecord, RenderState,
 };
 use crate::parser::{parse_block_field, parse_inline_code_only};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::process::Command;
 
 pub fn dispatch_block(state: &mut RenderState, bname: &str, buffer: &[String]) -> String {
@@ -249,6 +250,24 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     ));
 
     let page_url = format!("/{}.html#{}", state.pagename.replace('.', "/"), anchor_id);
+    if bname == "def" {
+        let raw_id = block_vals
+            .get("__id__")
+            .filter(|s| !s.is_empty())
+            .or_else(|| block_vals.get("term").filter(|s| !s.is_empty()));
+        if let Some(raw_id) = raw_id {
+            let def_ref_key = if !block_context.is_empty() && !raw_id.contains('.') {
+                slugify(&format!("{}.{}", block_context, raw_id))
+            } else {
+                slugify(raw_id)
+            };
+            state.defs.push(DefRecord {
+                ref_key: def_ref_key,
+                url: page_url.clone(),
+                related: block_vals.get("related").cloned().unwrap_or_default(),
+            });
+        }
+    }
     let mut json_s = format!("{{\"url\":\"{}\"", json_escape(&page_url));
     if !block_context.is_empty() {
         json_s.push_str(&format!(",\"__context__\":\"{}\"", json_escape(&block_context)));
@@ -258,17 +277,19 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
         if matches!(k.as_str(), "__id__" | "__context__" | "__entry__") {
             continue;
         }
-        let orig_v = block_vals.get(k).cloned().unwrap_or_default();
-        json_s.push_str(&format!(",\"{}\":\"{}\"", k, json_escape(&orig_v)));
+        let orig_v = block_vals.get(k).map(|s| s.as_str()).unwrap_or("");
+        let _ = write!(json_s, ",\"{}\":\"{}\"", k, json_escape(orig_v));
 
-        let dk_raw = display_keys.get(k).cloned().unwrap_or_default();
+        let dk_raw = display_keys.get(k).map(|s| s.as_str()).unwrap_or("");
         if dk_raw.is_empty() {
             continue;
         }
-        let mut dk = dk_raw;
-        let mut dv = display_vals.get(k).cloned().unwrap_or_default();
+        let mut dk = std::borrow::Cow::Borrowed(dk_raw);
+        let mut dv = std::borrow::Cow::Borrowed(
+            display_vals.get(k).map(|s| s.as_str()).unwrap_or(""),
+        );
 
-        if k == "__refs__" || dk == "__refs__" {
+        if k == "__refs__" || dk.as_ref() == "__refs__" {
             let prefix_name = if k != "__refs__" {
                 k.as_str()
             } else {
@@ -297,20 +318,21 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
                 }
             }
             rel_out.push_str("    </ul>");
-            dv = rel_out;
-            dk = prefix_name.to_string();
-        } else if orig_v == dv {
-            dv = parse_block_field(state, &dv, &block_context);
+            dv = std::borrow::Cow::Owned(rel_out);
+            dk = std::borrow::Cow::Owned(prefix_name.to_string());
+        } else if orig_v == dv.as_ref() {
+            dv = std::borrow::Cow::Owned(parse_block_field(state, dv.as_ref(), &block_context));
         } else {
             // Even when wrapped in <u>...</u> or context span, parse inline refs/tex if needed
         }
 
-        html_out.push_str(&format!(
+        let _ = write!(
+            html_out,
             "        <field id=\"field-{}-{}-{}\" class=\"field-{}-{}\">\n            <prefix id=\"prefix-{}-{}-{}\" class=\"prefix-{}-{}\">{}: </prefix><div id=\"text-{}-{}-{}\" class=\"text-prefix-{}-{}\">{}</div>\n        </field>\n",
             bname, dk, anchor_id_slug, bname, dk,
             bname, dk, anchor_id_slug, bname, dk, dk,
             bname, dk, anchor_id_slug, bname, dk, dv
-        ));
+        );
     }
 
     html_out.push_str("    </fields>\n</block>\n");

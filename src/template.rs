@@ -1,6 +1,6 @@
 use crate::bundle::{bundle_key, filter_existing_refs, ref_items};
 use crate::model::{
-    glob_match, html_escape, parse_kv_args, parse_list_value, RenderState, WikiContext,
+    glob_match, html_escape, parse_kv_args, parse_list_value, Config, RenderState, WikiContext,
 };
 use crate::parser::listing_pages;
 use std::collections::{HashMap, HashSet};
@@ -1177,7 +1177,7 @@ pub fn partial_help(ctx: &WikiContext, args: &str) -> String {
     html
 }
 
-fn resolve_include_path(ctx: &WikiContext, source_path: &Path, raw: &str) -> Option<PathBuf> {
+fn resolve_include_path(cfg: &Config, source_path: &Path, raw: &str) -> Option<PathBuf> {
     let path = Path::new(raw);
     if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
@@ -1187,15 +1187,15 @@ fn resolve_include_path(ctx: &WikiContext, source_path: &Path, raw: &str) -> Opt
     if let Some(parent) = source_path.parent() {
         candidates.push(parent.join(path));
     }
-    candidates.push(ctx.cfg.template_dir.join(path));
-    candidates.push(ctx.cfg.wiki_dir.join(path));
+    candidates.push(cfg.template_dir.join(path));
+    candidates.push(cfg.wiki_dir.join(path));
     candidates.push(path.to_path_buf());
 
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 fn expand_includes(
-    ctx: &WikiContext,
+    cfg: &Config,
     text: &str,
     source_path: &Path,
     depth: usize,
@@ -1241,7 +1241,7 @@ fn expand_includes(
                 .filter(|p| !p.is_empty());
 
             if let Some(include_path) = include_path {
-                if let Some(resolved) = resolve_include_path(ctx, source_path, &include_path) {
+                if let Some(resolved) = resolve_include_path(cfg, source_path, &include_path) {
                     let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
                     if stack.contains(&canonical) {
                         eprintln!(
@@ -1251,7 +1251,7 @@ fn expand_includes(
                     } else if let Ok(content) = fs::read_to_string(&resolved) {
                         stack.push(canonical);
                         let expanded =
-                            expand_includes(ctx, &content, &resolved, depth + 1, stack);
+                            expand_includes(cfg, &content, &resolved, depth + 1, stack);
                         stack.pop();
                         out.push_str(pre);
                         out.push_str(&expanded);
@@ -1288,19 +1288,112 @@ pub struct RenderedTemplate {
     pub scopes: Vec<String>,
 }
 
-pub fn render_template(
-    state: &RenderState,
-    template_path: &Path,
-    raw_layout: &str,
-    body_content: &str,
-    raw_content: &str,
-) -> RenderedTemplate {
+/// Expands `{{ include }}` directives once for a layout. The result does not
+/// depend on the page being rendered, so it can be cached per template.
+pub fn expand_layout(cfg: &Config, template_path: &Path, raw_layout: &str) -> String {
     let mut include_stack: Vec<PathBuf> = Vec::new();
     if let Ok(canonical) = fs::canonicalize(template_path) {
         include_stack.push(canonical);
     }
-    let raw_layout = expand_includes(state.ctx, raw_layout, template_path, 0, &mut include_stack);
+    expand_includes(cfg, raw_layout, template_path, 0, &mut include_stack)
+}
 
+fn expand_layout_directives(
+    state: &RenderState,
+    layout: &str,
+    body_content: &str,
+    p_menu: bool,
+    p_breadcrumb: bool,
+    p_featured: bool,
+) -> String {
+    let mut out = String::with_capacity(layout.len() + body_content.len());
+    let mut rem = layout;
+
+    while let Some(i1) = rem.find("{{") {
+        out.push_str(&rem[..i1]);
+        let rest = &rem[i1 + 2..];
+        let Some(i2) = rest.find("}}") else {
+            out.push_str("{{");
+            out.push_str(rest);
+            return out;
+        };
+        let inner_raw = &rest[..i2];
+        let inner = inner_raw.trim();
+        let (name, args) = match inner.find(char::is_whitespace) {
+            Some(i) => (&inner[..i], inner[i..].trim()),
+            None => (inner, ""),
+        };
+
+        let mut handled = true;
+        if name == "wiki.menu" || (name == "menu" && !args.is_empty()) {
+            if p_menu {
+                out.push_str(&partial_menu(state.ctx, &state.pagename, args));
+            }
+        } else if name == "wiki.breadcrumb" || name == "breadcrumb" {
+            if p_breadcrumb {
+                out.push_str(&partial_breadcrumb(state.ctx, &state.pagename, args));
+            }
+        } else if name == "wiki.related" || name == "related" {
+            out.push_str(&partial_related(state, args));
+        } else if name == "wiki.head" || name == "head" {
+            if args.is_empty() {
+                handled = false;
+            } else {
+                out.push_str(&partial_head(state, args));
+            }
+        } else if name == "wiki.author" || (name == "author" && !args.is_empty()) {
+            out.push_str(&partial_author(state, args));
+        } else if name == "wiki.search" || (name == "search" && !args.is_empty()) {
+            out.push_str(&partial_search(args));
+        } else if name == "wiki.settings" || (name == "settings" && !args.is_empty()) {
+            out.push_str(&partial_settings(state.ctx, args));
+        } else if name == "wiki.help" || (name == "help" && !args.is_empty()) {
+            out.push_str(&partial_help(state.ctx, args));
+        } else if name == "wiki.thumb" && args.is_empty() {
+            out.push_str(&partial_thumb(state));
+        } else if name == "wiki.tags" && args.is_empty() {
+            out.push_str(&partial_tags(state, ""));
+        } else if name == "wiki.featured" && args.is_empty() {
+            if p_featured {
+                out.push_str(&state.ctx.wiki_featured_html);
+            }
+        } else if name == "datetime.year" && args.is_empty() {
+            out.push_str("%%WIKI_BUILD_YEAR%%");
+        } else if name == "datetime.now" && args.is_empty() {
+            out.push_str("%%WIKI_BUILD_NOW%%");
+        } else if name == "page.name" && args.is_empty() {
+            out.push_str(&state.pagename);
+        } else if name == "page.title" && args.is_empty() {
+            let ptitle = state
+                .ctx
+                .page_meta
+                .get(&state.pagename)
+                .and_then(|m| if m.title.is_empty() { None } else { Some(m.title.as_str()) })
+                .unwrap_or(&state.pagename);
+            out.push_str(ptitle);
+        } else if name == "page.body" && args.is_empty() {
+            out.push_str(body_content);
+        } else {
+            handled = false;
+        }
+
+        if !handled {
+            out.push_str("{{");
+            out.push_str(inner_raw);
+            out.push_str("}}");
+        }
+        rem = &rest[i2 + 2..];
+    }
+    out.push_str(rem);
+    out
+}
+
+pub fn render_template(
+    state: &RenderState,
+    raw_layout: &str,
+    body_content: &str,
+    raw_content: &str,
+) -> RenderedTemplate {
     let mut layout_out: Vec<String> = Vec::new();
     let mut skip = false;
 
@@ -1378,93 +1471,9 @@ pub fn render_template(
         &state.ctx.cfg.source_dir,
     );
 
-    let mut rendered = format!("{}\n", layout_out.join("\n"));
-
-    // Expand parameterized {{ [wiki.]partial args }}
-    rendered = replace_partial_calls(&rendered, "menu", |args| {
-        if p_menu {
-            partial_menu(state.ctx, &state.pagename, args)
-        } else {
-            String::new()
-        }
-    });
-    rendered = replace_partial_calls(&rendered, "breadcrumb", |args| {
-        if p_breadcrumb {
-            partial_breadcrumb(state.ctx, &state.pagename, args)
-        } else {
-            String::new()
-        }
-    });
-    rendered = replace_partial_calls(&rendered, "related", |args| partial_related(state, args));
-    rendered = replace_partial_calls(&rendered, "head", |args| partial_head(state, args));
-    rendered = replace_partial_calls(&rendered, "author", |args| partial_author(state, args));
-    rendered = replace_partial_calls(&rendered, "search", |args| partial_search(args));
-    rendered =
-        replace_partial_calls(&rendered, "settings", |args| partial_settings(state.ctx, args));
-    rendered = replace_partial_calls(&rendered, "help", |args| partial_help(state.ctx, args));
-
-    // Simple fixed tags
-    if rendered.contains("{{ wiki.search }}") {
-        let v = partial_search("");
-        rendered = rendered.replace("{{ wiki.search }}", &v);
-    }
-    if rendered.contains("{{ wiki.thumb }}") {
-        let v = partial_thumb(state);
-        rendered = rendered.replace("{{ wiki.thumb }}", &v);
-    }
-    if rendered.contains("{{ wiki.tags }}") {
-        let v = partial_tags(state, "");
-        rendered = rendered.replace("{{ wiki.tags }}", &v);
-    }
-    if rendered.contains("{{ wiki.author }}") {
-        let v = partial_author(state, "");
-        rendered = rendered.replace("{{ wiki.author }}", &v);
-    }
-    if rendered.contains("{{ wiki.settings }}") {
-        let v = partial_settings(state.ctx, "");
-        rendered = rendered.replace("{{ wiki.settings }}", &v);
-    }
-    if rendered.contains("{{ wiki.help }}") {
-        let v = partial_help(state.ctx, "");
-        rendered = rendered.replace("{{ wiki.help }}", &v);
-    }
-    if rendered.contains("{{ wiki.menu }}") {
-        let v = if p_menu {
-            partial_menu(state.ctx, &state.pagename, "")
-        } else {
-            String::new()
-        };
-        rendered = rendered.replace("{{ wiki.menu }}", &v);
-    }
-    if rendered.contains("{{ wiki.featured }}") {
-        let v = if p_featured {
-            state.ctx.wiki_featured_html.as_str()
-        } else {
-            ""
-        };
-        rendered = rendered.replace("{{ wiki.featured }}", v);
-    }
-    if rendered.contains("{{ datetime.year }}") {
-        rendered = rendered.replace("{{ datetime.year }}", &state.ctx.cfg.build_year);
-    }
-    if rendered.contains("{{ datetime.now }}") {
-        rendered = rendered.replace("{{ datetime.now }}", &state.ctx.cfg.build_now);
-    }
-    if rendered.contains("{{ page.name }}") {
-        rendered = rendered.replace("{{ page.name }}", &state.pagename);
-    }
-    if rendered.contains("{{ page.title }}") {
-        let ptitle = state
-            .ctx
-            .page_meta
-            .get(&state.pagename)
-            .and_then(|m| if m.title.is_empty() { None } else { Some(m.title.as_str()) })
-            .unwrap_or(&state.pagename);
-        rendered = rendered.replace("{{ page.title }}", ptitle);
-    }
-    if rendered.contains("{{ page.body }}") {
-        rendered = rendered.replace("{{ page.body }}", body_content);
-    }
+    let layout = format!("{}\n", layout_out.join("\n"));
+    let mut rendered =
+        expand_layout_directives(state, &layout, body_content, p_menu, p_breadcrumb, p_featured);
 
     let auto_js =
         "<script>%%WIKI_SEARCH_CONFIG%%; if (typeof hljs !== 'undefined') hljs.highlightAll();</script>";
@@ -1577,66 +1586,6 @@ fn expand_frontmatter_vars(line: &str, vars: &HashMap<String, String>) -> String
     out
 }
 
-fn replace_partial_calls<F>(s: &str, name: &str, mut f: F) -> String
-where
-    F: FnMut(&str) -> String,
-{
-    let wiki_name = format!("wiki.{}", name);
-    let mut out = String::with_capacity(s.len());
-    let mut rem = s;
-
-    while let Some(i1) = rem.find("{{") {
-        let pre = &rem[..i1];
-        let rest = &rem[i1 + 2..];
-        let Some(i2) = rest.find("}}") else {
-            break;
-        };
-        let inner = rest[..i2].trim();
-
-        let matched_args = if let Some(after) = inner.strip_prefix(&wiki_name) {
-            if after.is_empty() {
-                if matches!(name, "breadcrumb" | "related") {
-                    Some("")
-                } else {
-                    None
-                }
-            } else if after.starts_with(char::is_whitespace) {
-                Some(after.trim())
-            } else {
-                None
-            }
-        } else if let Some(after) = inner.strip_prefix(name) {
-            if after.is_empty() {
-                if matches!(name, "breadcrumb" | "related") {
-                    Some("")
-                } else {
-                    None
-                }
-            } else if after.starts_with(char::is_whitespace) {
-                Some(after.trim())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(args) = matched_args {
-            out.push_str(pre);
-            out.push_str(&f(args));
-            rem = &rest[i2 + 2..];
-        } else {
-            out.push_str(pre);
-            out.push_str("{{");
-            out.push_str(&rest[..i2]);
-            out.push_str("}}");
-            rem = &rest[i2 + 2..];
-        }
-    }
-    out.push_str(rem);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,6 +1606,7 @@ mod tests {
             search_index_map: Default::default(),
             list_html_map: HashMap::new(),
             page_title_keys: HashMap::new(),
+        defs: Vec::new(),
         }
     }
 
@@ -1676,6 +1626,7 @@ mod tests {
                 target_page: String::new(),
                 jobs: 1,
                 force_rebuild: false,
+                clean_output: false,
                 minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),

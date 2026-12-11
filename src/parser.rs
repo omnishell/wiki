@@ -4,6 +4,7 @@ use crate::model::{
     split_num_prefix, strip_quotes, RenderState, WikiContext,
 };
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -431,7 +432,11 @@ pub fn parse_block_field(state: &mut RenderState, raw: &str, inherited_ctx: &str
     if raw.is_empty() {
         return String::new();
     }
-    let normalized = raw.replace('\t', "    ").replace('\u{00A0}', " ");
+    let normalized = if raw.contains('\t') || raw.contains('\u{00A0}') {
+        std::borrow::Cow::Owned(raw.replace('\t', "    ").replace('\u{00A0}', " "))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let trimmed_field = normalized.trim_matches(|c| matches!(c, ' ' | '\n' | '\r'));
     if trimmed_field.is_empty() {
         return String::new();
@@ -869,7 +874,7 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
         }
     }
 
-    let mut content_parts: Vec<String> = Vec::with_capacity(lines.len());
+    let mut content = String::with_capacity(raw_content.len().saturating_mul(2));
     let mut in_code_block = false;
     let mut in_html_pre = false;
     let mut in_custom_block = String::new();
@@ -886,17 +891,12 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
     let mut was_empty = false;
     let mut ignore_next_empty = false;
 
-    let close_lists =
-        |parts: &mut Vec<String>, indents: &mut Vec<usize>, types: &mut Vec<&str>| {
-            if !types.is_empty() {
-                let mut s = String::new();
-                while let Some(lt) = types.pop() {
-                    indents.pop();
-                    s.push_str(&format!("</li></{}>\n", lt));
-                }
-                parts.push(s);
-            }
-        };
+    let close_lists = |content: &mut String, indents: &mut Vec<usize>, types: &mut Vec<&str>| {
+        while let Some(lt) = types.pop() {
+            indents.pop();
+            let _ = write!(content, "</li></{}>\n", lt);
+        }
+    };
 
     for &raw_line in &lines[start_idx..] {
         let mut line = raw_line.trim_end_matches('\r').to_string();
@@ -906,12 +906,13 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
             let lt = line.trim();
             if lt.starts_with("{{") && lt.ends_with("}}") && lt[2..lt.len() - 2].trim() == "block.end"
             {
-                content_parts.push("</code></pre>\n".to_string());
+                content.push_str("</code></pre>\n");
                 in_code_block = false;
                 ignore_next_empty = true;
                 was_empty = true;
             } else {
-                content_parts.push(format!("{}\n", html_escape(&line)));
+                content.push_str(&html_escape(&line));
+                content.push('\n');
             }
             continue;
         }
@@ -922,16 +923,16 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
                 let inner = lt[2..lt.len() - 2].trim();
                 if let Some(args) = inner.strip_prefix("block.code") {
                     if args.is_empty() || args.starts_with(char::is_whitespace) {
-                        close_lists(&mut content_parts, &mut list_indents, &mut list_types);
-                        if content_parts.last().map(|s| s.as_str()) == Some("<br><br>\n") {
-                            content_parts.pop();
+                        close_lists(&mut content, &mut list_indents, &mut list_types);
+                        if content.ends_with("<br><br>\n") {
+                            content.truncate(content.len() - "<br><br>\n".len());
                         }
                         in_code_block = true;
                         let classes = build_code_classes(args);
                         if classes.contains("language-") {
-                            content_parts.push(format!("<pre><code class=\"{}\">\n", classes));
+                            let _ = write!(content, "<pre><code class=\"{}\">\n", classes);
                         } else {
-                            content_parts.push(format!("<pre><code class=\"{}\">", classes));
+                            let _ = write!(content, "<pre><code class=\"{}\">", classes);
                         }
                         continue;
                     }
@@ -959,7 +960,7 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
                         let rendered =
                             dispatch_block(state, &in_custom_block, &custom_block_buffer);
                         if !rendered.is_empty() {
-                            content_parts.push(rendered);
+                            content.push_str(&rendered);
                         }
                         in_custom_block.clear();
                         custom_block_indent.clear();
@@ -1018,9 +1019,9 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                     {
-                        close_lists(&mut content_parts, &mut list_indents, &mut list_types);
-                        if content_parts.last().map(|s| s.as_str()) == Some("<br><br>\n") {
-                            content_parts.pop();
+                        close_lists(&mut content, &mut list_indents, &mut list_types);
+                        if content.ends_with("<br><br>\n") {
+                            content.truncate(content.len() - "<br><br>\n".len());
                         }
                         in_custom_block = bname.to_string();
                         custom_block_indent = curr_indent.to_string();
@@ -1037,9 +1038,10 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
                 in_html_pre = false;
                 let before = html_escape(&line[..close_idx]);
                 let after = &line[close_idx + 6..];
-                content_parts.push(format!("{}</pre>{}\n", before, after));
+                let _ = write!(content, "{}</pre>{}\n", before, after);
             } else {
-                content_parts.push(format!("{}\n", html_escape(&line)));
+                content.push_str(&html_escape(&line));
+                content.push('\n');
             }
             continue;
         }
@@ -1048,7 +1050,7 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
             if let Some(gt) = line.find('>') {
                 let open_tag = &line[..gt + 1];
                 let after = html_escape(&line[gt + 1..]);
-                content_parts.push(format!("{}{}\n", open_tag, after));
+                let _ = write!(content, "{}{}\n", open_tag, after);
                 continue;
             }
         }
@@ -1073,7 +1075,7 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
             if let Some(rendered_h) = parse_header_line(
                 state,
                 &line,
-                &mut content_parts,
+                &mut content,
                 &mut list_indents,
                 &mut list_types,
             ) {
@@ -1087,7 +1089,7 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
                 &line,
                 &mut section_count,
                 &mut section_stack,
-                &mut content_parts,
+                &mut content,
                 &mut list_indents,
                 &mut list_types,
             ) {
@@ -1125,13 +1127,13 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
         } else if !list_types.is_empty() {
             if line.trim().is_empty() {
                 if !ignore_next_empty && !was_empty {
-                    content_parts.push("<br><br>\n".to_string());
+                    content.push_str("<br><br>\n");
                     was_empty = true;
                 }
                 continue;
             }
             if !line.starts_with(char::is_whitespace) {
-                close_lists(&mut content_parts, &mut list_indents, &mut list_types);
+                close_lists(&mut content, &mut list_indents, &mut list_types);
             }
         }
 
@@ -1139,31 +1141,33 @@ pub fn parse_page_body(state: &mut RenderState, raw_content: &str) -> String {
 
         if line.trim().is_empty() {
             if !ignore_next_empty && !was_empty {
-                content_parts.push("<br><br>\n".to_string());
+                content.push_str("<br><br>\n");
                 was_empty = true;
             }
         } else {
-            content_parts.push(format!("{}\n", line));
+            content.push_str(&line);
+            content.push('\n');
             was_empty = false;
             ignore_next_empty = set_ignore_this_turn;
         }
     }
 
-    close_lists(&mut content_parts, &mut list_indents, &mut list_types);
+    close_lists(&mut content, &mut list_indents, &mut list_types);
     while section_stack.pop().is_some() {
-        content_parts.push("</section>\n".to_string());
+        content.push_str("</section>\n");
     }
 
-    let mut content = content_parts.concat();
-    let full_toc = format!("<ul class=\"toc\">\n{}</ul>", state.toc_html);
-    content = content.replace("{{TOC_PLACEHOLDER}}", &full_toc);
+    if content.contains("{{TOC_PLACEHOLDER}}") {
+        let full_toc = format!("<ul class=\"toc\">\n{}</ul>", state.toc_html);
+        content = content.replace("{{TOC_PLACEHOLDER}}", &full_toc);
+    }
     content
 }
 
 fn parse_header_line(
     state: &mut RenderState,
     line: &str,
-    content_parts: &mut Vec<String>,
+    content: &mut String,
     list_indents: &mut Vec<usize>,
     list_types: &mut Vec<&str>,
 ) -> Option<String> {
@@ -1185,7 +1189,7 @@ fn parse_header_line(
     }
     while let Some(lt) = list_types.pop() {
         list_indents.pop();
-        content_parts.push(format!("</li></{}>\n", lt));
+        let _ = write!(content, "</li></{}>\n", lt);
     }
     let h_text = after_attr.trim_start();
     let style_str = format_header_attrs(attr_block);
@@ -1238,7 +1242,7 @@ fn parse_section_line(
     line: &str,
     section_count: &mut usize,
     section_stack: &mut Vec<usize>,
-    content_parts: &mut Vec<String>,
+    content: &mut String,
     list_indents: &mut Vec<usize>,
     list_types: &mut Vec<&str>,
 ) -> Option<String> {
@@ -1248,7 +1252,7 @@ fn parse_section_line(
     }
     while let Some(lt) = list_types.pop() {
         list_indents.pop();
-        content_parts.push(format!("</li></{}>\n", lt));
+        let _ = write!(content, "</li></{}>\n", lt);
     }
     let rest = &line[s_level..];
     let (attr_block, _) = extract_brace_attrs(rest);
@@ -2248,6 +2252,7 @@ mod tests {
                 target_page: String::new(),
                 jobs: 1,
                 force_rebuild: false,
+                clean_output: false,
                 minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),

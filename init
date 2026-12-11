@@ -93,7 +93,7 @@ COMMANDS:
     author ls                List registered authors
     author new/set           <author> -w/--wiki <wiki> -n/--name <name> -u/--url <url>
     author rm                <author>
-    build                    <wiki>[.<page>] [--rebuild] [--no-minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
+    build                    <wiki>[.<page>] [--rebuild] [--clean] [--no-minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
     serve                    <wiki> [-p/--port <port>]
 FLAGS:
   -h, --help    Show this help""" >&2
@@ -458,10 +458,11 @@ FLAGS:
             target="${WIKIS[0]:-}"
         fi
         
-        local o_cont="" o_dist="" o_tmpl="" o_stat="" o_assets="" o_cache="" o_jobs="" no_minify=0
+        local o_cont="" o_dist="" o_tmpl="" o_stat="" o_assets="" o_cache="" o_jobs="" no_minify=0 clean=0
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --no-minify) no_minify=1; shift ;;
+                --clean) clean=1; shift ;;
                 -c|--contents) o_cont="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
                 -d|--dist) o_dist="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
                 -t|--templates|--template) o_tmpl="$2"; shift 2 ;;
@@ -513,6 +514,7 @@ FLAGS:
         
         local cache_dir="${o_cache:-$BUILDDIR/.cache}"
         local force_rebuild=$rebuild
+        (( clean == 1 )) && force_rebuild=1
         local max_jobs="${o_jobs:-}"
         [[ -z "$max_jobs" ]] && max_jobs="$(nproc 2>/dev/null || echo 4)"
         (( max_jobs < 1 )) && max_jobs=4
@@ -560,6 +562,7 @@ FLAGS:
         [[ -n "$p_name" ]] && builder_args+=(--page "$p_name")
         (( force_rebuild == 1 )) && builder_args+=(--rebuild)
         (( no_minify == 1 )) && builder_args+=(--no-minify)
+        (( clean == 1 )) && builder_args+=(--clean)
 
         "$builder_bin" "${builder_args[@]}"
     }   
@@ -845,7 +848,7 @@ FLAGS:
                         declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]}" -- "$cur") )
                     fi
                 elif [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "--contents --dist --templates --template --static --assets --cache --jobs --rebuild --no-minify" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "--contents --dist --templates --template --static --assets --cache --jobs --rebuild --clean --no-minify" -- "$cur") )
                 fi
                 ;;
         esac

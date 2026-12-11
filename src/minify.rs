@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 const PRESERVE_TAGS: &[&str] = &["pre", "textarea", "script", "style", "svg", "math", "code"];
 const RAW_TEXT_TAGS: &[&str] = &["script", "style", "textarea"];
 
@@ -43,13 +41,7 @@ pub fn minify_html(input: &str) -> String {
             }
             let text = &input[start..i];
             if preserve.is_empty() {
-                let collapsed = collapse_whitespace(text);
-                for ch in collapsed.chars() {
-                    if ch == ' ' && out.ends_with(' ') {
-                        continue;
-                    }
-                    out.push(ch);
-                }
+                push_collapsed(&mut out, text);
             } else {
                 out.push_str(text);
             }
@@ -122,26 +114,30 @@ pub fn minify_html(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn collapse_whitespace(text: &str) -> Cow<'_, str> {
-    if !text.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut in_whitespace = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if !in_whitespace {
-                out.push(' ');
-                in_whitespace = true;
-            }
-        } else {
-            out.push(ch);
-            in_whitespace = false;
+fn push_collapsed(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !out.ends_with(' ') {
+            out.push(' ');
+        }
+        start = i;
     }
-    Cow::Owned(out)
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
 }
-
 fn parse_tag(tag: &str) -> Option<(String, bool, bool)> {
     let inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim_start();
     if inner.starts_with('!') || inner.starts_with('?') {

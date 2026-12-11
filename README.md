@@ -86,11 +86,17 @@ When a new wiki is registered, the default paths are `content/` (sources), `dist
 # Incremental build of an entire wiki (defaults to parallel jobs = CPU core count)
 wiki build <wiki_name> [-j|--jobs <N>]
 
-# Force a full rebuild ignoring cache
+# Re-render all pages, reusing caches and unchanged outputs where possible
 wiki build <wiki_name> --rebuild
+
+# Remove the output directory and build from scratch
+wiki build <wiki_name> --clean
 
 # Keep the generated HTML unminified (useful for debugging)
 wiki build <wiki_name> --no-minify
+
+# Print per-phase build timings
+WIKI_TIMINGS=1 wiki build <wiki_name>
 
 # Build a single page within a wiki (e.g., content/math/algebra.md -> mywiki.math.algebra)
 wiki build <wiki_name>.<page_slug>
@@ -114,6 +120,8 @@ wiki serve <wiki_name> -w|--watch [-p|--port <port>] [-o|--open] \
 ```
 
 Without `--watch`, `wiki serve` requires an existing output directory. With `--watch`, the server rebuilds changed content/templates and reloads the browser automatically. `--open` opens the site in the default browser.
+
+The bundled `bin/builder` is compiled with `-C opt-level=3 -C strip=debuginfo`. Use the same flags when recompiling it manually; an unoptimized debug build can make full rebuilds several times slower.
 
 Build outputs include the compiled HTML tree, `index.json` (search data), `defs.json` (definition graph), `_static/` (copied static files plus generated bundles), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
 
@@ -146,6 +154,8 @@ The incremental build records how each page depends on other content:
 - Cross-references such as `{{def:...}}`, `{{page:...}}`, and `{{topic:ref:label}}` invalidate pages when the reference map changes.
 
 The graph is stored in `rust_deps.cache` inside the cache directory. Deleting that file forces dependency metadata to be rebuilt on the next build.
+
+Builds reuse page sources across metadata scanning, LaTeX prewarming, and rendering, and layout includes are expanded once per template instead of once per page. Full-build metadata caching groups references by page in a single pass. Rendered page bodies and final HTML are cached per page and reused when the source content, layout version, and dependency signatures are unchanged. A lightweight source-tree fingerprint lets unchanged builds return before scanning or parsing anything. Output files are not rewritten when their cached HTML signature still matches, which makes warm `--rebuild` runs near-instant. Set `WIKI_TIMINGS=1` to print the time spent in each build phase.
 
 ---
 
@@ -466,11 +476,12 @@ The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is a
 ## 5. Build Outputs & Cache
 
 - HTML files are written under the output directory using the page slug path (for example `notes.intro` -> `notes/intro.html`).
+- `--rebuild` forces all pages through the build pipeline but reuses cached page bodies and final HTML when their signatures are unchanged, and skips rewriting unchanged output files. If sources, templates, the builder, static files, and assets are all unchanged, it returns immediately as up to date. Use `--clean` when the output directory itself must be removed first and caches should be bypassed.
 - `index.json` contains the client-side search index for pages, tags, and blocks.
-- `defs.json` contains definition URLs and dependency/reverse-dependency relationships.
+- `defs.json` contains definition URLs and dependency/reverse-dependency relationships. It is built directly from structured per-page definition records. A cached copy (`rust_defs.json`) and record signature (`rust_defs.hash`) let unchanged builds reuse the file instead of regenerating it.
 - `sitemap.xml` is generated when the wiki has a `domain` configured.
 - `_static/` mirrors the static directory; `_assets/` mirrors the assets directory and may contain generated WebP files.
-- The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, and the content dependency graph (`rust_deps.cache`) used by incremental builds. Use `--rebuild` to ignore it, or `-C|--cache <dir>` to place it elsewhere.
+- The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, rendered page bodies (`*_body.cache`), final tokenized HTML (`*_html.cache`), source tree fingerprints (`rust_content.hash`), bundle fingerprints (`rust_bundle.hash`), structured definition records, the content dependency graph (`rust_deps.cache`), and a cached `defs.json` used by incremental builds. Use `--clean` to remove the output directory and bypass caches, or `-C|--cache <dir>` to place the cache elsewhere.
 
 ---
 

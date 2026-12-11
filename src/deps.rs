@@ -228,6 +228,9 @@ pub fn scope_signature(
     page_meta: &HashMap<String, PageMeta>,
     source_dir: &Path,
 ) -> u64 {
+    if scopes.is_empty() {
+        return 0;
+    }
     let mut buf = String::new();
     let mut entries: Vec<(&String, &PageMeta)> = page_meta.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -287,6 +290,45 @@ pub fn refs_signature(refs: &HashMap<String, String>) -> u64 {
 
 /// Returns the pages whose cached dependency flags are invalidated by the
 /// current global signatures.
+
+pub fn final_signature(body_sig: u64, search_js_sig: u64, bundle_sig: u64) -> u64 {
+    let mut buf = String::new();
+    push_field(&mut buf, "final-v1");
+    push_field(&mut buf, &format!("{:016x}", body_sig));
+    push_field(&mut buf, &format!("{:016x}", search_js_sig));
+    push_field(&mut buf, &format!("{:016x}", bundle_sig));
+    fnv1a_hash(buf.as_bytes())
+}
+
+pub fn body_signature(
+    build_version: &str,
+    content_hash: u64,
+    flags: u8,
+    hierarchy_sig: u64,
+    listing_sig: u64,
+    refs_sig: u64,
+    scope_sig: u64,
+) -> u64 {
+    let mut buf = String::new();
+    push_field(&mut buf, "body-v1");
+    push_field(&mut buf, build_version);
+    push_field(&mut buf, &format!("{:016x}", content_hash));
+    push_field(&mut buf, &flags.to_string());
+    if flags & DEP_HIERARCHY != 0 {
+        push_field(&mut buf, &format!("{:016x}", hierarchy_sig));
+    }
+    if flags & DEP_LISTING != 0 {
+        push_field(&mut buf, &format!("{:016x}", listing_sig));
+    }
+    if flags & DEP_REFS != 0 {
+        push_field(&mut buf, &format!("{:016x}", refs_sig));
+    }
+    if scope_sig != 0 {
+        push_field(&mut buf, &format!("{:016x}", scope_sig));
+    }
+    fnv1a_hash(buf.as_bytes())
+}
+
 pub fn dependent_dirty_pages(
     previous: &DepCache,
     page_meta: &HashMap<String, PageMeta>,

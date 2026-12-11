@@ -9,13 +9,14 @@ mod template;
 
 use model::{
     fnv1a_hash, json_escape, load_omni_env, render_latex_expr, scan_page_metadata_and_refs,
-    slugify, sort_page_hierarchy, split_num_prefix, Config, PageMeta, PageRenderOutput,
-    RenderState, WikiContext,
+    slugify, sort_page_hierarchy, split_num_prefix, Config, DefRecord, PageMeta,
+    PageRenderOutput, RenderState, WikiContext,
 };
 use parser::parse_page_body;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, RwLock};
@@ -27,6 +28,22 @@ fn main() {
     let _ = fs::create_dir_all(&cfg.cache_dir);
     let _ = fs::create_dir_all(&cfg.build_dir);
 
+    let timings = env::var("WIKI_TIMINGS").is_ok();
+    let mut timing_last = std::time::Instant::now();
+    macro_rules! mark {
+        ($name:expr) => {
+            if timings {
+                let now = std::time::Instant::now();
+                eprintln!(
+                    "wiki:timing: {:<14} {:>8.2} ms",
+                    $name,
+                    now.duration_since(timing_last).as_secs_f64() * 1000.0
+                );
+                timing_last = now;
+            }
+        };
+    }
+
     let config_path = find_arg_val("--config");
     let omni = if let Some(cfg_file) = config_path.as_deref() {
         load_omni_env(Path::new(cfg_file))
@@ -35,6 +52,7 @@ fn main() {
     };
 
     let mut force_rebuild = cfg.force_rebuild;
+    let clean_output = cfg.clean_output;
 
     // 1. Check template + builder binary + registration config content fingerprint
     let mut tmpl_hash = compute_tree_fingerprint(&[
@@ -46,12 +64,13 @@ fn main() {
     }
     let tmpl_cache_file = cfg.cache_dir.join("rust_tmpl.hash");
     let old_tmpl_hash = fs::read_to_string(&tmpl_cache_file).unwrap_or_default();
-    if tmpl_hash != old_tmpl_hash.trim() {
+    let template_changed = tmpl_hash != old_tmpl_hash.trim();
+    if template_changed {
         force_rebuild = true;
         let _ = fs::write(&tmpl_cache_file, format!("{}\n", tmpl_hash));
     }
 
-    if cfg.target_page.is_empty() && force_rebuild {
+    if cfg.target_page.is_empty() && clean_output {
         eprintln!(
             "wiki:info: Cleaning and preparing environment for '{}'...",
             cfg.wiki_name
@@ -72,11 +91,57 @@ fn main() {
         let _ = fs::remove_file(cfg.cache_dir.join("rust_meta.cache"));
     }
 
+    mark!("fingerprint");
+
     // 2. Sync _static only if static fingerprint changed or force_rebuild
     sync_static_if_needed(&cfg, force_rebuild);
+    mark!("static");
 
     // 3. Bundle & minify CSS/JS referenced by {{ wiki.head }}
     let bundles = bundle::prepare_bundles(&cfg, &omni);
+    let bundle_sig = bundles_signature(&bundles);
+    let bundle_hash_path = cfg.cache_dir.join("rust_bundle.hash");
+    let old_bundle_sig = fs::read_to_string(&bundle_hash_path).unwrap_or_default();
+    let bundle_changed = old_bundle_sig.trim() != format!("{:016x}", bundle_sig);
+    mark!("bundles");
+
+    // 3b. Fast path: if sources, templates, binary, config, static and assets
+    // are all unchanged, every generated output is still valid.
+    let content_fp = compute_dir_stat_fingerprint(&cfg.source_dir);
+    let content_hash_path = cfg.cache_dir.join("rust_content.hash");
+    let old_content_fp = fs::read_to_string(&content_hash_path).unwrap_or_default();
+    if cfg.target_page.is_empty() {
+        sync_assets_if_needed(&cfg, force_rebuild);
+    }
+    mark!("assets");
+    if !clean_output
+        && !template_changed
+        && !bundle_changed
+        && cfg.target_page.is_empty()
+        && content_fp == old_content_fp.trim()
+        && cfg.build_dir.join("index.json").is_file()
+        && cfg.build_dir.join("defs.json").is_file()
+        && (cfg.domain.is_empty() || cfg.build_dir.join("sitemap.xml").is_file())
+    {
+        let cached_deps = deps::DepCache::load(&cfg.cache_dir.join("rust_deps.cache"));
+        if cached_deps.complete
+            && cached_deps.pages.keys().all(|slug| {
+                cfg.build_dir
+                    .join(format!("{}.html", slug.replace('.', "/")))
+                    .is_file()
+                    && cfg
+                        .cache_dir
+                        .join(format!("{}_rust.idx", slug))
+                        .is_file()
+            })
+        {
+            eprintln!(
+                "wiki:success: Wiki '{}' is up to date (no changes detected).",
+                cfg.wiki_name
+            );
+            return;
+        }
+    }
 
     // 4. Walk SOURCEDIR for *.wiki and *.md files
     let mut source_files: Vec<PathBuf> = Vec::new();
@@ -85,10 +150,10 @@ fn main() {
 
     // Load cached metadata & refs if available
     let meta_cache_path = cfg.cache_dir.join("rust_meta.cache");
-    let cached_entries = if !force_rebuild {
-        load_meta_cache(&meta_cache_path)
-    } else {
+    let cached_entries = if clean_output {
         HashMap::new()
+    } else {
+        load_meta_cache(&meta_cache_path)
     };
 
     let mut pages: Vec<String> = Vec::with_capacity(source_files.len());
@@ -102,89 +167,133 @@ fn main() {
     search_block_types.insert("page".to_string());
 
     let mut dirty_count = 0usize;
-    let mut found_paths: HashSet<String> = HashSet::with_capacity(source_files.len());
+    let found_paths: HashSet<String> = source_files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let mut page_sources: HashMap<String, String> = HashMap::new();
 
+    // Derive slugs and directory weights in source order, then scan pages in
+    // parallel. Directory weights depend on the first numbered directory seen.
+    let mut derived: Vec<(String, String)> = Vec::with_capacity(source_files.len());
     for file_path in &source_files {
-        let path_str = file_path.to_string_lossy().into_owned();
-        found_paths.insert(path_str.clone());
-
-        let (mtime, size) = file_mtime_size(file_path);
         let rel = file_path.strip_prefix(&cfg.source_dir).unwrap_or(file_path);
-        let (clean_slug, implicit_weight) = derive_slug_and_dir_weights(rel, &mut dir_weights);
+        derived.push(derive_slug_and_dir_weights(rel, &mut dir_weights));
+    }
 
-        let out_html = cfg
-            .build_dir
-            .join(format!("{}.html", clean_slug.replace('.', "/")));
-        let idx_cache = cfg.cache_dir.join(format!("{}_rust.idx", clean_slug));
+    let scanned: Mutex<Vec<ScannedPage>> = Mutex::new(Vec::with_capacity(source_files.len()));
+    let scan_queue = Mutex::new((0..source_files.len()).into_iter());
+    let scan_jobs = cfg.jobs.max(1);
+    std::thread::scope(|s| {
+        for _ in 0..scan_jobs {
+            let queue_ref = &scan_queue;
+            let out_ref = &scanned;
+            let cfg_ref = &cfg;
+            let cached_ref = &cached_entries;
+            let files_ref = &source_files;
+            let derived_ref = &derived;
+            s.spawn(move || loop {
+                let index = {
+                    let mut queue = queue_ref.lock().unwrap();
+                    queue.next()
+                };
+                let Some(index) = index else { break };
+                let file_path = &files_ref[index];
+                let (clean_slug, implicit_weight) = derived_ref[index].clone();
+                let (mtime, size) = file_mtime_size(file_path);
 
-        let mut pm = PageMeta {
-            slug: clean_slug.clone(),
-            file_path: file_path.clone(),
-            mtime,
-            size,
-            implicit_weight,
-            dirty: true,
-            ..Default::default()
-        };
+                let out_html = cfg_ref
+                    .build_dir
+                    .join(format!("{}.html", clean_slug.replace('.', "/")));
+                let idx_cache = cfg_ref.cache_dir.join(format!("{}_rust.idx", clean_slug));
 
-        let mut used_cache = false;
-        if let Some(ce) = cached_entries.get(&path_str) {
-            if ce.mtime == mtime && ce.size == size && out_html.is_file() && idx_cache.is_file() {
-                pm.hash = ce.hash;
-                pm.title = ce.title.clone();
-                pm.weight = ce.weight.clone();
-                pm.template = ce.template.clone();
-                pm.tags = ce.tags.clone();
-                pm.thumb = ce.thumb.clone();
-                pm.related = ce.related.clone();
-                pm.author = ce.author.clone();
-                pm.partials = ce.partials.clone();
-                pm.vars = ce.vars.clone();
-                pm.block_types = ce.block_types.clone();
-                pm.block_title_keys = ce.block_title_keys.clone();
-                pm.dirty = false;
-                for (btype, rkey, anc) in &ce.refs {
-                    refs.insert(
-                        format!("{}::{}", btype, rkey),
-                        format!("{}:{}", clean_slug, anc),
-                    );
-                    refs.insert(
-                        format!("{}::{}::{}::{}", cfg.wiki_name, cfg.wiki_env, btype, rkey),
-                        format!("{}:{}", clean_slug, anc),
-                    );
+                let mut pm = PageMeta {
+                    slug: clean_slug.clone(),
+                    file_path: file_path.clone(),
+                    mtime,
+                    size,
+                    implicit_weight,
+                    dirty: true,
+                    ..Default::default()
+                };
+                let mut page_refs = Vec::new();
+                let mut content = None;
+                let mut used_cache = false;
+
+                if !force_rebuild {
+                    if let Some(ce) = cached_ref.get(&file_path.to_string_lossy().into_owned()) {
+                        if ce.mtime == mtime
+                            && ce.size == size
+                            && out_html.is_file()
+                            && idx_cache.is_file()
+                        {
+                            pm.hash = ce.hash;
+                            pm.title = ce.title.clone();
+                            pm.weight = ce.weight.clone();
+                            pm.template = ce.template.clone();
+                            pm.tags = ce.tags.clone();
+                            pm.thumb = ce.thumb.clone();
+                            pm.related = ce.related.clone();
+                            pm.author = ce.author.clone();
+                            pm.partials = ce.partials.clone();
+                            pm.vars = ce.vars.clone();
+                            pm.block_types = ce.block_types.clone();
+                            pm.block_title_keys = ce.block_title_keys.clone();
+                            pm.dirty = false;
+                            page_refs = ce.refs.clone();
+                            used_cache = true;
+                        }
+                    }
                 }
-                used_cache = true;
-            }
+
+                if !used_cache {
+                    let text = fs::read_to_string(file_path).unwrap_or_default();
+                    pm.hash = fnv1a_hash(text.as_bytes());
+                    scan_page_metadata_and_refs(&text, &clean_slug, &mut pm, &mut page_refs);
+
+                    if let Some(ce) = cached_ref.get(&file_path.to_string_lossy().into_owned()) {
+                        if !force_rebuild
+                            && ce.hash == pm.hash
+                            && out_html.is_file()
+                            && idx_cache.is_file()
+                        {
+                            pm.dirty = false;
+                        }
+                    }
+                    content = Some(text);
+                }
+
+                out_ref.lock().unwrap().push(ScannedPage {
+                    index,
+                    clean_slug,
+                    pm,
+                    refs: page_refs,
+                    content,
+                });
+            });
         }
+    });
 
-        if !used_cache {
-            let content = fs::read_to_string(file_path).unwrap_or_default();
-            pm.hash = fnv1a_hash(content.as_bytes());
-            let mut page_refs = Vec::new();
-            scan_page_metadata_and_refs(&content, &clean_slug, &mut pm, &mut page_refs);
-
-            if let Some(ce) = cached_entries.get(&path_str) {
-                if !force_rebuild
-                    && ce.hash == pm.hash
-                    && out_html.is_file()
-                    && idx_cache.is_file()
-                {
-                    pm.dirty = false;
-                }
-            }
-            if pm.dirty {
-                dirty_count += 1;
-            }
-            for (btype, rkey, anc) in page_refs {
-                refs.insert(
-                    format!("{}::{}", btype, rkey),
-                    format!("{}:{}", clean_slug, anc),
-                );
-                refs.insert(
-                    format!("{}::{}::{}::{}", cfg.wiki_name, cfg.wiki_env, btype, rkey),
-                    format!("{}:{}", clean_slug, anc),
-                );
-            }
+    let mut scanned = scanned.into_inner().unwrap();
+    scanned.sort_by_key(|item| item.index);
+    for item in scanned {
+        let clean_slug = item.clean_slug;
+        let pm = item.pm;
+        if pm.dirty {
+            dirty_count += 1;
+        }
+        for (btype, rkey, anc) in item.refs {
+            refs.insert(
+                format!("{}::{}", btype, rkey),
+                format!("{}:{}", clean_slug, anc),
+            );
+            refs.insert(
+                format!("{}::{}::{}::{}", cfg.wiki_name, cfg.wiki_env, btype, rkey),
+                format!("{}:{}", clean_slug, anc),
+            );
+        }
+        if let Some(content) = item.content {
+            page_sources.insert(clean_slug.clone(), content);
         }
 
         for bt in &pm.block_types {
@@ -205,10 +314,15 @@ fn main() {
         page_meta.insert(clean_slug, pm);
     }
 
+    mark!("scan");
+
     let deleted_count = cached_entries
         .keys()
         .filter(|k| !found_paths.contains(*k))
         .count();
+    if deleted_count > 0 {
+        remove_deleted_page_outputs(&cfg, &cached_entries, &found_paths);
+    }
 
     // 4. Compute directory hierarchy & best pages
     let mut page_weights_map: HashMap<String, String> = dir_weights.clone();
@@ -273,7 +387,7 @@ fn main() {
     let listing_sig = deps::listing_signature(&page_meta, &dir_weights);
     let refs_sig = deps::refs_signature(&refs);
     let deps_cache_path = cfg.cache_dir.join("rust_deps.cache");
-    let previous_deps = if force_rebuild {
+    let previous_deps = if clean_output {
         deps::DepCache::default()
     } else {
         deps::DepCache::load(&deps_cache_path)
@@ -292,6 +406,54 @@ fn main() {
         )
     };
 
+    let search_js = format_search_config_js(&search_block_types, &block_title_keys);
+    let search_js_sig = fnv1a_hash(search_js.as_bytes());
+
+    // A page body depends only on its source, refs, listings, and scoped
+    // listings, not on the layout. Reuse it when those inputs are unchanged.
+    let body_sigs: HashMap<String, u64> = if previous_deps.complete {
+        page_meta
+            .iter()
+            .filter_map(|(slug, pm)| {
+                let idx_cache = cfg.cache_dir.join(format!("{}_rust.idx", slug));
+                if !idx_cache.is_file() {
+                    return None;
+                }
+                let dep = previous_deps.pages.get(slug);
+                let flags = dep.map(|d| d.flags).unwrap_or(0);
+                let scopes = dep.map(|d| d.scopes.as_slice()).unwrap_or(&[]);
+                let scope_sig = if scopes.is_empty() {
+                    0
+                } else {
+                    deps::scope_signature(scopes, &page_meta, &cfg.source_dir)
+                };
+                Some((
+                    slug.clone(),
+                    deps::body_signature(
+                        &tmpl_hash,
+                        pm.hash,
+                        flags,
+                        hierarchy_sig,
+                        listing_sig,
+                        refs_sig,
+                        scope_sig,
+                    ),
+                ))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let final_sigs: HashMap<String, u64> = body_sigs
+        .iter()
+        .map(|(slug, sig)| {
+            (
+                slug.clone(),
+                deps::final_signature(*sig, search_js_sig, bundle_sig),
+            )
+        })
+        .collect();
+
     // 6. Instantaneous short-circuit if nothing changed!
     if !force_rebuild
         && dirty_count == 0
@@ -308,13 +470,7 @@ fn main() {
         return;
     }
 
-    // 7. Sync & convert WebP assets only if assets changed (skip on single-page build)
-    if cfg.target_page.is_empty() {
-        sync_assets_if_needed(&cfg, force_rebuild);
-    }
-
-    // 8. Build SEARCH_CONFIG JS
-    let search_js = format_search_config_js(&search_block_types, &block_title_keys);
+    mark!("deps");
 
     // 9. Determine targets to render
     let build_targets: Vec<String> = if !cfg.target_page.is_empty() {
@@ -328,16 +484,37 @@ fn main() {
         pages.clone()
     };
 
-    let render_targets: Vec<String> = build_targets
+    let mut render_targets: Vec<String> = build_targets
         .iter()
         .filter(|p| {
-            force_rebuild
+            let normally_needed = force_rebuild
                 || !cfg.target_page.is_empty()
                 || page_meta.get(*p).map(|m| m.dirty).unwrap_or(true)
-                || dep_dirty.contains(*p)
+                || dep_dirty.contains(*p);
+            if !normally_needed {
+                return false;
+            }
+            if !cfg.target_page.is_empty() {
+                return true;
+            }
+            let Some(final_sig) = final_sigs.get(*p) else {
+                return true;
+            };
+            let out_html = cfg
+                .build_dir
+                .join(format!("{}.html", p.replace('.', "/")));
+            let idx_cache = cfg.cache_dir.join(format!("{}_rust.idx", p));
+            let html_cache = cfg.cache_dir.join(format!("{}_html.cache", p));
+            !(out_html.is_file()
+                && idx_cache.is_file()
+                && html_cache_has_sig(&html_cache, *final_sig))
         })
         .cloned()
         .collect();
+    // Largest-first scheduling keeps the parallel render tail short.
+    render_targets.sort_by_key(|p| {
+        std::cmp::Reverse(page_meta.get(p).map(|m| m.size).unwrap_or(0))
+    });
 
     // 9. Load templates & LaTeX cache only if rendering pages
     let latex_cache_file = cfg.cache_dir.join("latex.cache");
@@ -354,7 +531,8 @@ fn main() {
         if let Some(tmpl_path) = resolve_template_path(p, &page_meta, &omni, &cfg.template_dir) {
             if !layout_cache.contains_key(&tmpl_path) {
                 if let Ok(raw) = fs::read_to_string(&tmpl_path) {
-                    layout_cache.insert(tmpl_path.clone(), raw);
+                    let expanded = template::expand_layout(&cfg, &tmpl_path, &raw);
+                    layout_cache.insert(tmpl_path.clone(), expanded);
                 }
             }
             page_tmpl_paths.insert(p.clone(), tmpl_path);
@@ -384,11 +562,13 @@ fn main() {
 
     ctx.wiki_featured_html = build_featured_html(&ctx);
     ctx.wiki_menu_html = build_default_menu_html(&ctx, None);
+    mark!("context");
 
     // 10. Pre-batch uncached LaTeX expressions in parallel before page rendering
     if !render_targets.is_empty() {
-        prewarm_latex_parallel(&ctx, &render_targets);
+        prewarm_latex_parallel(&ctx, &render_targets, &page_sources);
     }
+    mark!("latex");
 
     // 11. Render dirty pages in parallel across worker threads
     let rendered_outputs: Mutex<Vec<PageRenderOutput>> = Mutex::new(Vec::new());
@@ -401,6 +581,9 @@ fn main() {
                 let ctx_ref = &ctx;
                 let tmpl_ref = &page_tmpl_paths;
                 let out_ref = &rendered_outputs;
+                let sources_ref = &page_sources;
+                let bodies_ref = &body_sigs;
+                let tmpl_hash_ref = &tmpl_hash;
                 s.spawn(move || loop {
                     let next_slug = {
                         let mut q = q_ref.lock().unwrap();
@@ -408,7 +591,19 @@ fn main() {
                     };
                     let Some(slug) = next_slug else { break };
                     if let Some(tmpl_p) = tmpl_ref.get(&slug) {
-                        if let Some(out) = render_single_page(ctx_ref, &slug, tmpl_p) {
+                        if let Some(out) = render_single_page(
+                            ctx_ref,
+                            &slug,
+                            tmpl_p,
+                            sources_ref,
+                            bodies_ref,
+                            tmpl_hash_ref,
+                            hierarchy_sig,
+                            listing_sig,
+                            refs_sig,
+                            search_js_sig,
+                            bundle_sig,
+                        ) {
                             write_page_idx_cache(&ctx_ref.cfg.cache_dir, &out);
                             out_ref.lock().unwrap().push(out);
                         }
@@ -420,8 +615,11 @@ fn main() {
         save_latex_cache(&latex_cache_file, &ctx.latex_cache.read().unwrap());
     }
 
+    mark!("render");
+
     // Save updated metadata cache
     save_meta_cache(&meta_cache_path, &ctx);
+    mark!("cache-meta");
 
     // Save the content dependency graph. A single-page build updates only the
     // rendered page entry and keeps the previous global signatures, so the next
@@ -482,6 +680,7 @@ fn main() {
         };
         cache.save(&deps_cache_path);
     }
+    mark!("deps-cache");
 
     // If single-page build, we're done!
     if !ctx.cfg.target_page.is_empty() {
@@ -490,6 +689,7 @@ fn main() {
 
     // 12. Merge search index & defs.json in memory
     let mut merged_index: BTreeMap<String, String> = BTreeMap::new();
+    let mut defs_records: Vec<DefRecord> = Vec::new();
     let mut fresh_map: HashMap<String, PageRenderOutput> = rendered_outputs
         .into_inner()
         .unwrap()
@@ -505,38 +705,85 @@ fn main() {
             for (k, tk) in fresh.title_keys {
                 block_title_keys.entry(k).or_insert(tk);
             }
-        } else if let Some((entries, tkeys)) = read_page_idx_cache(&ctx.cfg.cache_dir, p) {
+            defs_records.extend(fresh.defs);
+        } else if let Some((entries, tkeys, defs)) =
+            read_page_idx_cache(&ctx.cfg.cache_dir, p)
+        {
             for (k, v) in entries {
                 merged_index.entry(k).or_default().push_str(&v);
             }
             for (k, tk) in tkeys {
                 block_title_keys.entry(k).or_insert(tk);
             }
+            defs_records.extend(defs);
         }
     }
 
-    write_search_index_json(&ctx.cfg.build_dir.join("index.json"), &merged_index);
-    write_defs_index_json(
-        &ctx.cfg.build_dir.join("defs.json"),
-        merged_index.get("def").map(|s| s.as_str()).unwrap_or(""),
-    );
-    write_sitemap_xml(&ctx);
+    mark!("merge-index");
+    std::thread::scope(|s| {
+        let search_path = ctx.cfg.build_dir.join("index.json");
+        let defs_path = ctx.cfg.build_dir.join("defs.json");
+        let cache_dir = &ctx.cfg.cache_dir;
+        s.spawn(move || write_search_index_json(&search_path, &merged_index));
+        s.spawn(move || write_defs_index_json(&defs_path, cache_dir, &defs_records));
+        write_sitemap_xml(&ctx);
+    });
+    mark!("outputs");
+    if ctx.cfg.target_page.is_empty() {
+        let _ = fs::write(&content_hash_path, format!("{}\n", content_fp));
+        let _ = fs::write(&bundle_hash_path, format!("{:016x}\n", bundle_sig));
+    }
+    let _ = timing_last;
 }
 
 fn render_single_page(
     ctx: &WikiContext,
     pagename: &str,
     tmpl_path: &Path,
+    page_sources: &HashMap<String, String>,
+    body_sigs: &HashMap<String, u64>,
+    build_version: &str,
+    hierarchy_sig: u64,
+    listing_sig: u64,
+    refs_sig: u64,
+    search_js_sig: u64,
+    bundle_sig: u64,
 ) -> Option<PageRenderOutput> {
     let pm = ctx.page_meta.get(pagename)?;
+    let out_path = ctx
+        .cfg
+        .build_dir
+        .join(format!("{}.html", pagename.replace('.', "/")));
+    let idx_cache = ctx.cfg.cache_dir.join(format!("{}_rust.idx", pagename));
+    let html_cache_path = ctx.cfg.cache_dir.join(format!("{}_html.cache", pagename));
+    let body_sig = body_sigs.get(pagename).copied();
+    let final_sig = body_sig.map(|sig| deps::final_signature(sig, search_js_sig, bundle_sig));
+
+    if let (Some(sig), true) = (final_sig, idx_cache.is_file()) {
+        if let Some(cached_html) = read_html_cache(&html_cache_path, sig) {
+            if !out_path.is_file() {
+                write_final_html(&out_path, &cached_html, &ctx.cfg);
+                println!("wiki:success: Cached -> {}", out_path.display());
+            }
+            return None;
+        }
+    }
+
     let raw_layout = ctx.layout_cache.get(tmpl_path)?;
-    let raw_content = fs::read_to_string(&pm.file_path).ok()?;
+    let raw_content = match page_sources.get(pagename) {
+        Some(content) => std::borrow::Cow::Borrowed(content.as_str()),
+        None => std::borrow::Cow::Owned(fs::read_to_string(&pm.file_path).ok()?),
+    };
 
     let current_dir = pagename
         .rfind('.')
         .map(|i| &pagename[..i])
         .unwrap_or(".")
         .to_string();
+
+    let body_cache_path = ctx.cfg.cache_dir.join(format!("{}_body.cache", pagename));
+    let cached_body = body_sig.and_then(|sig| read_body_cache(&body_cache_path, sig));
+    let body_reused = cached_body.is_some();
 
     let mut state = RenderState {
         ctx,
@@ -550,93 +797,129 @@ fn render_single_page(
         search_index_map: BTreeMap::new(),
         list_html_map: HashMap::new(),
         page_title_keys: HashMap::new(),
+        defs: Vec::new(),
     };
 
-    let body_html = parse_page_body(&mut state, &raw_content);
+    let body_html = if let Some(body) = cached_body {
+        body
+    } else {
+        let body = parse_page_body(&mut state, &raw_content);
 
-    // Add page & tag entries to search_index_map
-    let plain_text = strip_html_tags(&body_html);
-    let enc_url = json_escape(&format!("/{}.html", pagename.replace('.', "/")));
-    let enc_pagename = json_escape(pagename);
-    let enc_category = json_escape(&current_dir);
-    let file_tags = state
-        .page_vars
-        .get("page.tags")
-        .or_else(|| state.page_vars.get("tags"))
-        .cloned()
-        .unwrap_or_else(|| pm.tags.clone());
-    let enc_tags = json_escape(&file_tags);
+        // Add page & tag entries to search_index_map
+        let plain_text = strip_html_tags(&body);
+        let enc_url = json_escape(&format!("/{}.html", pagename.replace('.', "/")));
+        let enc_pagename = json_escape(pagename);
+        let enc_category = json_escape(&current_dir);
+        let file_tags = state
+            .page_vars
+            .get("page.tags")
+            .or_else(|| state.page_vars.get("tags"))
+            .cloned()
+            .unwrap_or_else(|| pm.tags.clone());
+        let enc_tags = json_escape(&file_tags);
 
-    state
-        .search_index_map
-        .entry("page".to_string())
-        .or_default()
-        .push_str(&format!(
-            "{{\"url\":\"{}\",\"pagename\":\"{}\",\"category\":\"{}\",\"content\":\"{}\",\"globals.tags\":\"{}\"}},\n",
-            enc_url,
-            enc_pagename,
-            enc_category,
-            json_escape(&plain_text),
-            enc_tags
-        ));
+        state
+            .search_index_map
+            .entry("page".to_string())
+            .or_default()
+            .push_str(&format!(
+                "{{\"url\":\"{}\",\"pagename\":\"{}\",\"category\":\"{}\",\"content\":\"{}\",\"globals.tags\":\"{}\"}},\n",
+                enc_url,
+                enc_pagename,
+                enc_category,
+                json_escape(&plain_text),
+                enc_tags
+            ));
 
-    if !file_tags.is_empty() {
-        let tag_buf = state.search_index_map.entry("tag".to_string()).or_default();
-        for t in file_tags.split([',', ' ']) {
-            let t = t.trim();
-            if !t.is_empty() {
-                tag_buf.push_str(&format!(
-                    "{{\"url\":\"{}\",\"tag\":\"{}\",\"pagename\":\"{}\"}},\n",
-                    enc_url,
-                    json_escape(t),
-                    enc_pagename
-                ));
+        if !file_tags.is_empty() {
+            let tag_buf = state.search_index_map.entry("tag".to_string()).or_default();
+            for t in file_tags.split([',', ' ']) {
+                let t = t.trim();
+                if !t.is_empty() {
+                    tag_buf.push_str(&format!(
+                        "{{\"url\":\"{}\",\"tag\":\"{}\",\"pagename\":\"{}\"}},\n",
+                        enc_url,
+                        json_escape(t),
+                        enc_pagename
+                    ));
+                }
             }
         }
-    }
+        body
+    };
 
-    let rendered = render_template(&state, tmpl_path, raw_layout, &body_html, &raw_content);
-    let final_html = if ctx.cfg.minify_html {
+    let rendered = render_template(&state, raw_layout, &body_html, &raw_content);
+    let token_html = if ctx.cfg.minify_html {
         minify::minify_html(&rendered.html)
     } else {
         rendered.html
     };
-    let out_path = ctx
-        .cfg
-        .build_dir
-        .join(format!("{}.html", pagename.replace('.', "/")));
-    if let Some(parent) = out_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let body_sig = body_sig.unwrap_or_else(|| {
+        deps::body_signature(
+            build_version,
+            pm.hash,
+            rendered.flags,
+            hierarchy_sig,
+            listing_sig,
+            refs_sig,
+            rendered.scope_sig,
+        )
+    });
+    if !body_reused {
+        write_body_cache(&body_cache_path, body_sig, &body_html);
     }
-    let _ = fs::write(&out_path, final_html);
+    let final_sig = deps::final_signature(body_sig, search_js_sig, bundle_sig);
+    write_html_cache(&html_cache_path, final_sig, &token_html);
+    write_final_html(&out_path, &token_html, &ctx.cfg);
     println!("wiki:success: Rendered -> {}", out_path.display());
 
-    Some(PageRenderOutput {
-        slug: pagename.to_string(),
-        search_entries: state.search_index_map,
-        title_keys: state.page_title_keys,
-        deps: rendered.flags,
-        scope_sig: rendered.scope_sig,
-        scopes: rendered.scopes,
-    })
+    if body_reused {
+        None
+    } else {
+        Some(PageRenderOutput {
+            slug: pagename.to_string(),
+            search_entries: state.search_index_map,
+            title_keys: state.page_title_keys,
+            deps: rendered.flags,
+            scope_sig: rendered.scope_sig,
+            scopes: rendered.scopes,
+            defs: state.defs,
+        })
+    }
 }
 
 fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut text_start = 0;
     let mut in_tag = false;
-    for ch in html.chars() {
-        if ch == '<' {
+
+    while i < bytes.len() {
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+                text_start = i + 1;
+            }
+        } else if bytes[i] == b'<' {
+            if text_start < i {
+                out.push_str(&html[text_start..i]);
+            }
             in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
         }
+        i += 1;
+    }
+    if !in_tag && text_start < bytes.len() {
+        out.push_str(&html[text_start..]);
     }
     out
 }
 
-fn prewarm_latex_parallel(ctx: &WikiContext, render_targets: &[String]) {
+fn prewarm_latex_parallel(
+    ctx: &WikiContext,
+    render_targets: &[String],
+    page_sources: &HashMap<String, String>,
+) {
     let mut tasks: Vec<(bool, String)> = Vec::new();
     let mut seen: HashSet<(bool, String)> = HashSet::new();
 
@@ -646,8 +929,12 @@ fn prewarm_latex_parallel(ctx: &WikiContext, render_targets: &[String]) {
             let Some(pm) = ctx.page_meta.get(slug) else {
                 continue;
             };
-            let Ok(text) = fs::read_to_string(&pm.file_path) else {
-                continue;
+            let text = match page_sources.get(slug) {
+                Some(content) => std::borrow::Cow::Borrowed(content.as_str()),
+                None => match fs::read_to_string(&pm.file_path) {
+                    Ok(content) => std::borrow::Cow::Owned(content),
+                    Err(_) => continue,
+                },
             };
             extract_latex_from_source(&text, &mut |inline, expr| {
                 let key = if inline {
@@ -795,9 +1082,39 @@ fn write_search_index_json(path: &Path, map: &BTreeMap<String, String>) {
     let _ = fs::write(path, out);
 }
 
-fn write_defs_index_json(path: &Path, defs_data: &str) {
-    if defs_data.trim().is_empty() {
-        let _ = fs::write(path, "{\n}\n");
+fn write_defs_index_json(path: &Path, cache_dir: &Path, defs: &[DefRecord]) {
+    let mut sig_buf = String::from("defs-v1\x1f");
+    for def in defs {
+        sig_buf.push_str(&def.ref_key);
+        sig_buf.push('\x1f');
+        sig_buf.push_str(&def.url);
+        sig_buf.push('\x1f');
+        sig_buf.push_str(&def.related);
+        sig_buf.push('\x1e');
+    }
+    let sig = fnv1a_hash(sig_buf.as_bytes());
+    let hash_path = cache_dir.join("rust_defs.hash");
+    let cached_json = cache_dir.join("rust_defs.json");
+    let sig_matches = fs::read_to_string(&hash_path)
+        .map(|old| old.trim() == format!("{:016x}", sig))
+        .unwrap_or(false);
+
+    if sig_matches {
+        if path.is_file() {
+            println!("wiki:success: defs index unchanged -> {}", path.display());
+            return;
+        }
+        if cached_json.is_file() && fs::copy(&cached_json, path).is_ok() {
+            println!("wiki:success: Cached defs index -> {}", path.display());
+            return;
+        }
+    }
+
+    if defs.is_empty() {
+        let body = "{\n}\n";
+        let _ = fs::write(path, body);
+        let _ = fs::write(&cached_json, body);
+        let _ = fs::write(&hash_path, format!("{:016x}\n", sig));
         println!("wiki:success: Generated defs index -> {}", path.display());
         return;
     }
@@ -808,38 +1125,27 @@ fn write_defs_index_json(path: &Path, defs_data: &str) {
     let mut defs_rdeps: HashMap<String, Vec<String>> = HashMap::new();
     let mut seen_deps: HashSet<(String, String)> = HashSet::new();
     let mut seen_rdeps: HashSet<(String, String)> = HashSet::new();
+    let mut slug_cache: HashMap<&str, String> = HashMap::new();
 
-    for line in defs_data.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let url = extract_json_str(line, "url");
-        let context = extract_json_str(line, "__context__");
-        let term = extract_json_str(line, "term");
-        let id = extract_json_str(line, "__id__");
-        let related = extract_json_str(line, "related");
-
-        let raw_id = if !id.is_empty() { id } else { term };
-        if raw_id.is_empty() {
-            continue;
-        }
-        let ref_key = if !context.is_empty() && !raw_id.contains('.') {
-            slugify(&format!("{}.{}", context, raw_id))
-        } else {
-            slugify(&raw_id)
-        };
-
-        if !defs_urls.contains_key(&ref_key) {
-            defs_urls.insert(ref_key.clone(), url);
+    for def in defs {
+        let ref_key = &def.ref_key;
+        if !defs_urls.contains_key(ref_key) {
+            defs_urls.insert(ref_key.clone(), def.url.clone());
             keys_order.push(ref_key.clone());
         }
 
-        if !related.is_empty() {
-            for item in related.split(',') {
+        if !def.related.is_empty() {
+            for item in def.related.split(',') {
                 let r_raw = item.trim().strip_prefix("def.").unwrap_or(item.trim());
                 if !r_raw.is_empty() {
-                    let r = slugify(r_raw);
+                    let r = match slug_cache.get(r_raw) {
+                        Some(cached) => cached.clone(),
+                        None => {
+                            let slug = slugify(r_raw);
+                            slug_cache.insert(r_raw, slug.clone());
+                            slug
+                        }
+                    };
                     if !r.is_empty() {
                         if seen_deps.insert((ref_key.clone(), r.clone())) {
                             defs_deps
@@ -873,32 +1179,11 @@ fn write_defs_index_json(path: &Path, defs_data: &str) {
         ));
     }
     out.push_str("\n}\n");
-    let _ = fs::write(path, out);
+    let _ = fs::write(path, &out);
+    let _ = fs::write(&cached_json, out);
+    let _ = fs::write(&hash_path, format!("{:016x}\n", sig));
     println!("wiki:success: Generated defs index -> {}", path.display());
 }
-
-fn extract_json_str(line: &str, key: &str) -> String {
-    let pat = format!("\"{}\":\"", key);
-    let Some(idx) = line.find(&pat) else {
-        return String::new();
-    };
-    let rest = &line[idx + pat.len()..];
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(esc) = chars.next() {
-                out.push(esc);
-            }
-        } else if c == '"' {
-            break;
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn write_sitemap_xml(ctx: &WikiContext) {
     if ctx.cfg.domain.is_empty() {
         return;
@@ -1041,6 +1326,29 @@ fn collect_wiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn remove_deleted_page_outputs(
+    cfg: &Config,
+    cached_entries: &HashMap<String, CachedMetaEntry>,
+    found_paths: &HashSet<String>,
+) {
+    let mut tmp_weights: HashMap<String, String> = HashMap::new();
+    for old_path in cached_entries.keys() {
+        if found_paths.contains(old_path) {
+            continue;
+        }
+        let path = Path::new(old_path);
+        let rel = path.strip_prefix(&cfg.source_dir).unwrap_or(path);
+        let (slug, _) = derive_slug_and_dir_weights(rel, &mut tmp_weights);
+        let _ = fs::remove_file(
+            cfg.build_dir
+                .join(format!("{}.html", slug.replace('.', "/"))),
+        );
+        let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_rust.idx", slug)));
+        let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_body.cache", slug)));
+        let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_html.cache", slug)));
+    }
+}
+
 fn derive_slug_and_dir_weights(
     rel: &Path,
     dir_weights: &mut HashMap<String, String>,
@@ -1084,7 +1392,7 @@ fn file_mtime_size(p: &Path) -> (u64, u64) {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         (mtime, md.len())
     } else {
@@ -1125,6 +1433,27 @@ fn compute_config_fingerprint(path: &Path) -> String {
     let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines.sort_unstable();
     format!("{:016x}", fnv1a_hash(lines.join("\n").as_bytes()))
+}
+
+fn bundles_signature(bundles: &bundle::Bundles) -> u64 {
+    let mut buf = String::new();
+    let mut css: Vec<(&String, &String)> = bundles.css.iter().collect();
+    css.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in css {
+        buf.push_str(k);
+        buf.push('\x1f');
+        buf.push_str(v);
+        buf.push('\x1e');
+    }
+    let mut js: Vec<(&String, &String)> = bundles.js.iter().collect();
+    js.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in js {
+        buf.push_str(k);
+        buf.push('\x1f');
+        buf.push_str(v);
+        buf.push('\x1e');
+    }
+    fnv1a_hash(buf.as_bytes())
 }
 
 fn compute_dir_stat_fingerprint(dir: &Path) -> String {
@@ -1263,6 +1592,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+struct ScannedPage {
+    index: usize,
+    clean_slug: String,
+    pm: PageMeta,
+    refs: Vec<(String, String, String)>,
+    content: Option<String>,
+}
+
 #[derive(Default)]
 struct CachedMetaEntry {
     mtime: u64,
@@ -1283,6 +1620,28 @@ struct CachedMetaEntry {
 }
 
 fn save_meta_cache(path: &Path, ctx: &WikiContext) {
+    // Group references by page in one pass. The previous nested scan was
+    // O(pages * refs) and dominated full rebuilds on larger wikis.
+    let mut refs_by_page: HashMap<&str, Vec<String>> = HashMap::new();
+    for (rk, rv) in &ctx.refs {
+        let Some((btype, rkey)) = rk.split_once("::") else {
+            continue;
+        };
+        if rkey.contains("::") {
+            continue;
+        }
+        let Some((page, anc)) = rv.split_once(':') else {
+            continue;
+        };
+        if page.starts_with("http://") || page.starts_with("https://") {
+            continue;
+        }
+        refs_by_page
+            .entry(page)
+            .or_default()
+            .push(format!("{}\x1D{}\x1D{}", btype, rkey, anc));
+    }
+
     let mut out = String::new();
     for p in &ctx.pages {
         let Some(pm) = ctx.page_meta.get(p) else {
@@ -1307,19 +1666,7 @@ fn save_meta_cache(path: &Path, ctx: &WikiContext) {
             })
             .collect();
 
-        let prefix_target = format!("{}:", p);
-        let mut page_refs: Vec<String> = Vec::new();
-        for (rk, rv) in &ctx.refs {
-            if !rk.contains("::") {
-                continue;
-            }
-            if rk.matches("::").count() == 1 && rv.starts_with(&prefix_target) {
-                if let Some((btype, rkey)) = rk.split_once("::") {
-                    let anc = &rv[prefix_target.len()..];
-                    page_refs.push(format!("{}\x1D{}\x1D{}", btype, rkey, anc));
-                }
-            }
-        }
+        let page_refs = refs_by_page.get(p.as_str());
 
         out.push_str(&format!(
             "{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\n",
@@ -1338,7 +1685,7 @@ fn save_meta_cache(path: &Path, ctx: &WikiContext) {
             btypes.join(","),
             bkeys.join(","),
             vars_enc.join("\x1E"),
-            page_refs.join("\x1E")
+            page_refs.map(|v| v.join("\x1E")).unwrap_or_default()
         ));
     }
     let _ = fs::write(path, out);
@@ -1404,30 +1751,115 @@ fn write_page_idx_cache(cache_dir: &Path, out: &PageRenderOutput) {
         let escaped = chunk.replace('\n', "\x01");
         buf.push_str(&format!("IDX\x1F{}\x1F{}\n", k, escaped));
     }
+    for def in &out.defs {
+        let related = def.related.replace('\n', "\x01");
+        buf.push_str(&format!(
+            "DEF\x1F{}\x1F{}\x1F{}\n",
+            def.ref_key, def.url, related
+        ));
+    }
     let _ = fs::write(p, buf);
 }
 
 fn read_page_idx_cache(
     cache_dir: &Path,
     slug: &str,
-) -> Option<(BTreeMap<String, String>, HashMap<String, String>)> {
+) -> Option<(
+    BTreeMap<String, String>,
+    HashMap<String, String>,
+    Vec<DefRecord>,
+)> {
     let p = cache_dir.join(format!("{}_rust.idx", slug));
     let text = fs::read_to_string(p).ok()?;
     let mut entries = BTreeMap::new();
     let mut tkeys = HashMap::new();
+    let mut defs = Vec::new();
     for line in text.lines() {
-        let mut sp = line.splitn(3, '\x1F');
-        match (sp.next(), sp.next(), sp.next()) {
-            (Some("TK"), Some(k), Some(tk)) => {
+        let mut sp = line.splitn(4, '\x1F');
+        match (sp.next(), sp.next(), sp.next(), sp.next()) {
+            (Some("TK"), Some(k), Some(tk), _) => {
                 tkeys.insert(k.to_string(), tk.to_string());
             }
-            (Some("IDX"), Some(k), Some(c)) => {
+            (Some("IDX"), Some(k), Some(c), _) => {
                 entries.insert(k.to_string(), c.replace('\x01', "\n"));
+            }
+            (Some("DEF"), Some(ref_key), Some(url), Some(related)) => {
+                defs.push(DefRecord {
+                    ref_key: ref_key.to_string(),
+                    url: url.to_string(),
+                    related: related.replace('\x01', "\n"),
+                });
             }
             _ => {}
         }
     }
-    Some((entries, tkeys))
+    Some((entries, tkeys, defs))
+}
+
+fn html_cache_has_sig(path: &Path, expected_sig: u64) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut header = String::new();
+    if reader.read_line(&mut header).is_err() {
+        return false;
+    }
+    header
+        .strip_prefix("SIG\t")
+        .and_then(|sig| u64::from_str_radix(sig.trim(), 16).ok())
+        == Some(expected_sig)
+}
+
+fn read_html_cache(path: &Path, expected_sig: u64) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let (header, body) = text.split_once('\n')?;
+    let sig = header.strip_prefix("SIG\t")?;
+    if u64::from_str_radix(sig.trim(), 16).ok()? == expected_sig {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_html_cache(path: &Path, sig: u64, html: &str) {
+    let mut out = String::with_capacity(html.len() + 32);
+    out.push_str(&format!("SIG\t{:016x}\n", sig));
+    out.push_str(html);
+    let _ = fs::write(path, out);
+}
+
+fn finalize_html(html: &str, cfg: &Config) -> String {
+    if !html.contains("%%WIKI_BUILD_") {
+        return html.to_string();
+    }
+    html.replace("%%WIKI_BUILD_YEAR%%", &cfg.build_year)
+        .replace("%%WIKI_BUILD_NOW%%", &cfg.build_now)
+}
+
+fn write_final_html(path: &Path, token_html: &str, cfg: &Config) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, finalize_html(token_html, cfg));
+}
+
+fn read_body_cache(path: &Path, expected_sig: u64) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let (header, body) = text.split_once('\n')?;
+    let sig = header.strip_prefix("SIG\t")?;
+    if u64::from_str_radix(sig.trim(), 16).ok()? == expected_sig {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_body_cache(path: &Path, sig: u64, body: &str) {
+    let mut out = String::with_capacity(body.len() + 32);
+    out.push_str(&format!("SIG\t{:016x}\n", sig));
+    out.push_str(body);
+    let _ = fs::write(path, out);
 }
 
 fn load_latex_cache(path: &Path) -> HashMap<String, String> {
@@ -1483,6 +1915,7 @@ fn parse_cli() -> Config {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut force_rebuild = false;
+    let mut clean_output = false;
     let mut minify_html = true;
 
     let mut i = 1;
@@ -1536,6 +1969,11 @@ fn parse_cli() -> Config {
                 force_rebuild = true;
                 i += 1;
             }
+            "--clean" => {
+                force_rebuild = true;
+                clean_output = true;
+                i += 1;
+            }
             "--minify" => {
                 minify_html = true;
                 i += 1;
@@ -1572,6 +2010,7 @@ fn parse_cli() -> Config {
         target_page,
         jobs,
         force_rebuild,
+        clean_output,
         minify_html,
         build_year,
         build_now,
