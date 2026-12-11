@@ -1,5 +1,7 @@
 use crate::bundle::{bundle_key, filter_existing_refs, ref_items};
-use crate::model::{glob_match, parse_kv_args, parse_list_value, RenderState, WikiContext};
+use crate::model::{
+    glob_match, html_escape, parse_kv_args, parse_list_value, RenderState, WikiContext,
+};
 use crate::parser::listing_pages;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -496,6 +498,43 @@ fn head_value(state: &RenderState, value: &str) -> String {
     }
 }
 
+fn absolute_head_url(ctx: &WikiContext, path: &str) -> String {
+    let path = path.trim();
+    if path.starts_with("http://")
+        || path.starts_with("https://")
+        || path.starts_with("//")
+    {
+        return path.to_string();
+    }
+    if ctx.cfg.domain.is_empty() {
+        return path.to_string();
+    }
+    let mut domain = ctx.cfg.domain.trim_end_matches('/').to_string();
+    if !domain.starts_with("http://") && !domain.starts_with("https://") {
+        domain = format!("https://{}", domain);
+    }
+    if path.is_empty() {
+        domain
+    } else if path.starts_with('/') {
+        format!("{}{}", domain, path)
+    } else {
+        format!("{}/{}", domain, path)
+    }
+}
+
+fn page_canonical_url(state: &RenderState) -> Option<String> {
+    if state.ctx.cfg.domain.is_empty() {
+        return None;
+    }
+    let path = format!("{}.html", state.pagename.replace('.', "/"));
+    let path = if path == "index.html" {
+        "/".to_string()
+    } else {
+        format!("/{}", path)
+    };
+    Some(absolute_head_url(state.ctx, &path))
+}
+
 pub fn partial_head(state: &RenderState, args: &str) -> String {
     let mut h_title = String::new();
     let mut h_desc = String::new();
@@ -549,14 +588,30 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
         h_thumb = format!("/_assets/{}", h_thumb);
     }
 
+    let canonical_url = page_canonical_url(state);
+    let title_html = html_escape(&h_title);
+    let desc_html = html_escape(&h_desc);
+    let image_url = if h_thumb.is_empty() {
+        String::new()
+    } else {
+        absolute_head_url(state.ctx, &h_thumb)
+    };
+    let image_html = html_escape(&image_url);
+
     let mut out = format!(
         "<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>{}</title>\n",
-        h_title
+        title_html
     );
     if !h_desc.is_empty() {
         out.push_str(&format!(
             "<meta name=\"description\" content=\"{}\">\n",
-            h_desc
+            desc_html
+        ));
+    }
+    if let Some(url) = &canonical_url {
+        out.push_str(&format!(
+            "<link rel=\"canonical\" href=\"{}\">\n",
+            html_escape(url)
         ));
     }
 
@@ -589,12 +644,49 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
         }
     }
 
+    out.push_str("<meta property=\"og:type\" content=\"website\">\n");
+    if !h_title.is_empty() {
+        out.push_str(&format!(
+            "<meta property=\"og:title\" content=\"{}\">\n",
+            title_html
+        ));
+        out.push_str(&format!(
+            "<meta name=\"twitter:title\" content=\"{}\">\n",
+            title_html
+        ));
+    }
+    if !h_desc.is_empty() {
+        out.push_str(&format!(
+            "<meta property=\"og:description\" content=\"{}\">\n",
+            desc_html
+        ));
+        out.push_str(&format!(
+            "<meta name=\"twitter:description\" content=\"{}\">\n",
+            desc_html
+        ));
+    }
+    if let Some(url) = &canonical_url {
+        out.push_str(&format!(
+            "<meta property=\"og:url\" content=\"{}\">\n",
+            html_escape(url)
+        ));
+    }
     if !h_thumb.is_empty() {
-        out.push_str(&format!("<meta property=\"og:title\" content=\"{}\">\n", h_title));
-        out.push_str(&format!("<meta property=\"og:image\" content=\"{}\">\n", h_thumb));
+        out.push_str(&format!(
+            "<meta property=\"og:image\" content=\"{}\">\n",
+            image_html
+        ));
         out.push_str("<meta name=\"twitter:card\" content=\"summary_large_image\">\n");
-        out.push_str(&format!("<meta name=\"twitter:title\" content=\"{}\">\n", h_title));
-        out.push_str(&format!("<meta name=\"twitter:image\" content=\"{}\">\n", h_thumb));
+        out.push_str(&format!(
+            "<meta name=\"twitter:image\" content=\"{}\">\n",
+            image_html
+        ));
+        out.push_str(&format!(
+            "<meta property=\"og:image:alt\" content=\"{}\">\n",
+            title_html
+        ));
+    } else {
+        out.push_str("<meta name=\"twitter:card\" content=\"summary\">\n");
     }
 
     out.push_str(
@@ -613,7 +705,7 @@ pub fn partial_head(state: &RenderState, args: &str) -> String {
             }
             wiki.full(true);
         });
-    </script>\n</head>",
+    </script>\n",
     );
     out
 }
@@ -827,11 +919,58 @@ fn resolve_icon_html(ctx: &WikiContext, icon: &str) -> String {
     }
 }
 
+fn settings_select_row(
+    key: &str,
+    label: &str,
+    default_value: &str,
+    options: &[(&str, &str)],
+) -> String {
+    let mut opts = String::new();
+    for (value, text) in options {
+        let selected = if *value == default_value {
+            " selected"
+        } else {
+            ""
+        };
+        opts.push_str(&format!(
+            "                        <option value=\"{}\"{}>{}</option>\n",
+            value, selected, text
+        ));
+    }
+    let mut html = String::new();
+    html.push_str(&format!(
+        "            <div class=\"settings-row\" data-setting=\"{}\">\n",
+        key
+    ));
+    html.push_str(&format!(
+        "                <span class=\"settings-label\" id=\"settings-{}\">{}</span>\n",
+        key, label
+    ));
+    html.push_str("                <div class=\"settings-segmented\">\n");
+    html.push_str(&format!(
+        "                    <select id=\"settings-{}-select\" class=\"settings-select\" aria-labelledby=\"settings-{}\">\n",
+        key, key
+    ));
+    html.push_str(&opts);
+    html.push_str("                    </select>\n                </div>\n            </div>\n");
+    html
+}
+
 pub fn partial_settings(ctx: &WikiContext, args: &str) -> String {
     let mut s_label = String::new();
     let mut s_icon = String::new();
     let mut s_content_align = false;
     let mut s_content_align_desc = String::new();
+    let mut s_content_width = false;
+    let mut s_content_width_desc = String::new();
+    let mut s_title_font_size = false;
+    let mut s_title_font_size_desc = String::new();
+    let mut s_title_font_family = false;
+    let mut s_title_font_family_desc = String::new();
+    let mut s_text_font_size = false;
+    let mut s_text_font_size_desc = String::new();
+    let mut s_text_font_family = false;
+    let mut s_text_font_family_desc = String::new();
     let mut s_button = true;
     let mut s_themes_selector = false;
     let mut s_themes_path = String::new();
@@ -843,6 +982,16 @@ pub fn partial_settings(ctx: &WikiContext, args: &str) -> String {
             "icon" => s_icon = v,
             "content_align" => s_content_align = v.eq_ignore_ascii_case("true"),
             "content_align_desc" => s_content_align_desc = v,
+            "content_width" => s_content_width = v.eq_ignore_ascii_case("true"),
+            "content_width_desc" => s_content_width_desc = v,
+            "title_font_size" => s_title_font_size = v.eq_ignore_ascii_case("true"),
+            "title_font_size_desc" => s_title_font_size_desc = v,
+            "title_font_family" => s_title_font_family = v.eq_ignore_ascii_case("true"),
+            "title_font_family_desc" => s_title_font_family_desc = v,
+            "text_font_size" => s_text_font_size = v.eq_ignore_ascii_case("true"),
+            "text_font_size_desc" => s_text_font_size_desc = v,
+            "text_font_family" => s_text_font_family = v.eq_ignore_ascii_case("true"),
+            "text_font_family_desc" => s_text_font_family_desc = v,
             "button" => s_button = !v.eq_ignore_ascii_case("false"),
             "themes_selector" => s_themes_selector = v.eq_ignore_ascii_case("true"),
             "themes_path" => s_themes_path = v,
@@ -883,6 +1032,66 @@ pub fn partial_settings(ctx: &WikiContext, args: &str) -> String {
         html.push_str(&format!(
             "            <div class=\"settings-row\" data-setting=\"content-align\">\n                <span class=\"settings-label\" id=\"settings-content-align\">{}</span>\n                <div class=\"settings-segmented\" role=\"radiogroup\" aria-labelledby=\"settings-content-align\">\n                <button type=\"button\" role=\"radio\" data-value=\"left\" aria-label=\"à esquerda\" aria-checked=\"false\" tabindex=\"-1\">\n                    <svg viewBox=\"0 0 20 16\" width=\"20\" height=\"16\" aria-hidden=\"true\"><rect x=\"0.5\" y=\"0.5\" width=\"19\" height=\"15\" fill=\"none\" stroke=\"currentColor\"/><rect x=\"3\" y=\"4\" width=\"5\" height=\"8\" fill=\"currentColor\"/></svg>\n                </button>\n                <button type=\"button\" role=\"radio\" data-value=\"center\" aria-label=\"centralizado\" aria-checked=\"false\" tabindex=\"-1\">\n                    <svg viewBox=\"0 0 20 16\" width=\"20\" height=\"16\" aria-hidden=\"true\"><rect x=\"0.5\" y=\"0.5\" width=\"19\" height=\"15\" fill=\"none\" stroke=\"currentColor\"/><rect x=\"7.5\" y=\"4\" width=\"5\" height=\"8\" fill=\"currentColor\"/></svg>\n                </button>\n                <button type=\"button\" role=\"radio\" data-value=\"right\" aria-label=\"à direita\" aria-checked=\"false\" tabindex=\"-1\">\n                    <svg viewBox=\"0 0 20 16\" width=\"20\" height=\"16\" aria-hidden=\"true\"><rect x=\"0.5\" y=\"0.5\" width=\"19\" height=\"15\" fill=\"none\" stroke=\"currentColor\"/><rect x=\"12\" y=\"4\" width=\"5\" height=\"8\" fill=\"currentColor\"/></svg>\n                </button>\n                </div>\n            </div>\n",
             s_content_align_desc
+        ));
+    }
+
+    if s_content_width {
+        html.push_str(&settings_select_row(
+            "content-width",
+            &s_content_width_desc,
+            "default",
+            &[
+                ("narrow", "narrow"),
+                ("default", "default"),
+                ("wide", "wide"),
+                ("full", "full"),
+            ],
+        ));
+    }
+
+    if s_title_font_size {
+        html.push_str(&settings_select_row(
+            "title-font-size",
+            &s_title_font_size_desc,
+            "default",
+            &[
+                ("small", "small"),
+                ("default", "default"),
+                ("large", "large"),
+                ("xlarge", "xlarge"),
+            ],
+        ));
+    }
+
+    if s_title_font_family {
+        html.push_str(&settings_select_row(
+            "title-font-family",
+            &s_title_font_family_desc,
+            "sans",
+            &[("sans", "sans"), ("mono", "mono")],
+        ));
+    }
+
+    if s_text_font_size {
+        html.push_str(&settings_select_row(
+            "text-font-size",
+            &s_text_font_size_desc,
+            "default",
+            &[
+                ("small", "small"),
+                ("default", "default"),
+                ("large", "large"),
+                ("xlarge", "xlarge"),
+            ],
+        ));
+    }
+
+    if s_text_font_family {
+        html.push_str(&settings_select_row(
+            "text-font-family",
+            &s_text_font_family_desc,
+            "mono",
+            &[("sans", "sans"), ("mono", "mono")],
         ));
     }
 
@@ -1481,5 +1690,48 @@ mod tests {
         assert!(html.contains("<title>notes.intro</title>"));
         assert!(html.contains("<meta name=\"description\" content=\"Description\">"));
         assert!(html.contains("/_assets/thumb.png"));
+    }
+
+    #[test]
+    fn head_social_metadata_uses_absolute_urls() {
+        let mut ctx = empty_context();
+        ctx.cfg.domain = "lemmagrp.com".to_string();
+        let state = head_state(&ctx, HashMap::new());
+
+        let html = partial_head(
+            &state,
+            r#"title="Home" desc="Description" thumb="/_static/og.png""#,
+        );
+
+        assert!(html.contains(r#"<meta property="og:title" content="Home">"#));
+        assert!(html.contains(r#"<meta property="og:description" content="Description">"#));
+        assert!(html.contains(r#"<meta property="og:url" content="https://lemmagrp.com/notes/intro.html">"#));
+        assert!(html.contains(r#"<meta property="og:image" content="https://lemmagrp.com/_static/og.png">"#));
+        assert!(html.contains(r#"<link rel="canonical" href="https://lemmagrp.com/notes/intro.html">"#));
+        assert!(!html.contains("</head>"));
+    }
+
+    #[test]
+    fn settings_generates_layout_and_typography_selects() {
+        let ctx = empty_context();
+
+        let html = partial_settings(
+            &ctx,
+            "content_width=true content_width_desc=\"largura\" title_font_size=true title_font_size_desc=\"tamanho do título\" title_font_family=true title_font_family_desc=\"fonte do título\" text_font_size=true text_font_size_desc=\"tamanho do texto\" text_font_family=true text_font_family_desc=\"fonte do texto\"",
+        );
+
+        for key in [
+            "content-width",
+            "title-font-size",
+            "title-font-family",
+            "text-font-size",
+            "text-font-family",
+        ] {
+            assert!(html.contains(&format!("data-setting=\"{}\">", key)));
+            assert!(html.contains(&format!("id=\"settings-{}-select\"", key)));
+        }
+        assert!(html.contains("<option value=\"narrow\">narrow</option>"));
+        assert!(html.contains("<option value=\"xlarge\">xlarge</option>"));
+        assert!(html.contains("<option value=\"sans\">sans</option>"));
     }
 }

@@ -383,6 +383,8 @@ A layout is a normal HTML file; the page content is inserted where it contains `
 
 For `title`, `desc`, and `thumb`, the first non-empty item is used. For `css` and `js`, all items whose local files exist (or that are external URLs) are included.
 
+`wiki.head` also emits social-sharing metadata (`og:*` and `twitter:*`). The `title` and `desc` values feed the page title and descriptions, while `thumb` becomes the preview image. When a wiki has a configured domain, the canonical URL and preview image URL are emitted as absolute URLs, which social networks require. `wiki.head` must be placed inside a `<head>` element; it does not close the element itself.
+
 #### HTML Includes
 
 Use `{{ include path=<path> }}` inside a layout (or inside another included HTML file) to insert the contents of an HTML file:
@@ -414,7 +416,7 @@ Use `{{ include path=<path> }}` inside a layout (or inside another included HTML
 | `{{ wiki.breadcrumb ... }}` / `{{ breadcrumb ... }}` | Breadcrumb trail. Args: `root_label`, `page_label`/`label`, `sep`. |
 | `{{ wiki.featured }}` | Featured/top-level pages menu. |
 | `{{ wiki.search ... }}` / `{{ search ... }}` | Search UI. Args: `modal`, `page`, `placeholder`. |
-| `{{ wiki.settings ... }}` / `{{ settings ... }}` | Settings UI. Args: `label`, `icon`, `content_align`, `content_align_desc`, `button`, `themes_selector`, `themes_path`, `themes_desc`. |
+| `{{ wiki.settings ... }}` / `{{ settings ... }}` | Settings UI. Args: `label`, `icon`, `button`, `content_align`/`content_align_desc`, `content_width`/`content_width_desc`, `title_font_size`/`title_font_size_desc`, `title_font_family`/`title_font_family_desc`, `text_font_size`/`text_font_size_desc`, `text_font_family`/`text_font_family_desc`, `themes_selector`, `themes_path`, `themes_desc`. |
 | `{{ wiki.help ... }}` / `{{ help ... }}` | Help UI. Args: `button`, `label`, `icon`, plus `key=description` rows. |
 | `{{ wiki.author ... }}` / `{{ author ... }}` | Page author metadata in layout templates. Arg: `prefix`. |
 | `{{ wiki.tags ... }}` / `{{ tags ... }}` | Tag list. Arg: `prefix`. |
