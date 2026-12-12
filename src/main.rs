@@ -10,9 +10,9 @@ mod parser;
 mod template;
 
 use model::{
-    fnv1a_hash, json_escape, load_omni_env, render_latex_expr, scan_page_metadata_and_refs,
-    slugify, sort_page_hierarchy, split_num_prefix, Config, DefRecord, PageMeta,
-    PageRenderOutput, RefRecord, RenderState, WikiContext,
+    compact_search_text, fnv1a_hash, json_escape, load_omni_env, render_latex_expr,
+    scan_page_metadata_and_refs, slugify, sort_page_hierarchy, split_num_prefix, Config,
+    DefRecord, PageMeta, PageRenderOutput, RefRecord, RenderState, WikiContext,
 };
 use parser::parse_page_body;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -774,7 +774,7 @@ fn main() {
 
     for p in &ctx.pages {
         let category = p.rfind('.').map(|i| &p[..i]).unwrap_or(".");
-        let shard = format!("shard-{:03}", fnv1a_hash(category.as_bytes()) % 64);
+        let shard = format!("shard-{:03}", fnv1a_hash(category.as_bytes()) % 16);
         if let Some(fresh) = fresh_map.remove(p) {
             for (k, v) in fresh.search_entries {
                 merged_shards
@@ -897,7 +897,7 @@ fn render_single_page(
         let body = parse_page_body(&mut state, &raw_content);
 
         // Add page & tag entries to search_index_map
-        let plain_text = strip_html_tags(&body);
+        let plain_text = compact_search_text(&strip_html_tags(&body), 2000);
         let enc_url = json_escape(&format!("/{}.html", pagename.replace('.', "/")));
         let enc_pagename = json_escape(pagename);
         let enc_category = json_escape(&current_dir);
@@ -1169,7 +1169,7 @@ fn write_if_changed(path: &Path, content: &str) -> bool {
 }
 
 fn def_shard_id(key: &str) -> String {
-    let shard = fnv1a_hash(key.as_bytes()) % 256;
+    let shard = fnv1a_hash(key.as_bytes()) % 64;
     format!("shard-{:03}", shard)
 }
 
@@ -1199,10 +1199,18 @@ fn write_search_index_json(
     };
     let search_root = build_root.join("search");
     let cache_root = cache_dir.join("search_shards");
+    let layout_path = cache_dir.join("rust_search_shard_layout");
+    let layout = "fixed-16-v2";
+    if fs::read_to_string(&layout_path).unwrap_or_default().trim() != layout {
+        let _ = fs::remove_dir_all(&search_root);
+        let _ = fs::remove_dir_all(&cache_root);
+        let _ = fs::write(&layout_path, format!("{}\n", layout));
+    }
     let _ = fs::create_dir_all(&search_root);
     let _ = fs::create_dir_all(&cache_root);
 
     let mut manifest_shards: Vec<(String, String)> = Vec::new();
+    let mut build_sig = String::from("search-v3\x1f");
     for ((kind, shard), chunk) in shards {
         let items = chunk.trim_end_matches('\n').trim_end_matches(',');
         let body = format!(
@@ -1210,6 +1218,12 @@ fn write_search_index_json(
             json_escape(kind),
             items
         );
+        build_sig.push_str(kind);
+        build_sig.push('\x1f');
+        build_sig.push_str(shard);
+        build_sig.push('\x1f');
+        build_sig.push_str(&body);
+        build_sig.push('\x1e');
         let rel = format!("{}/{}.json", kind, shard);
         let out_path = search_root.join(&rel);
         let cache_path = cache_root.join(&rel);
@@ -1219,8 +1233,12 @@ fn write_search_index_json(
         }
         manifest_shards.push((kind.clone(), format!("/search/{}", rel)));
     }
+    let build_hash = fnv1a_hash(build_sig.as_bytes());
 
-    let mut manifest = String::from("{\n  \"version\": 2,\n  \"shards\": [");
+    let mut manifest = format!(
+        "{{\n  \"version\": 3,\n  \"build\": \"{:016x}\",\n  \"shards\": [",
+        build_hash
+    );
     for (i, (kind, url)) in manifest_shards.iter().enumerate() {
         if i > 0 {
             manifest.push(',');
@@ -1253,7 +1271,7 @@ fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &
     let _ = fs::create_dir_all(&cache_shards);
     let _ = fs::create_dir_all(&cache_sigs);
     let layout_path = cache_dir.join("rust_defs_shard_layout");
-    let layout = "fixed-256-v2";
+    let layout = "fixed-64-v3";
     if fs::read_to_string(&layout_path).unwrap_or_default().trim() != layout {
         remove_json_files(&defs_root);
         remove_json_files(&cache_shards);
@@ -1271,7 +1289,7 @@ fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &
     }
 
     let mut shard_names: Vec<String> = Vec::new();
-    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_sig = String::from("defs-manifest-v3\x1f");
 
     for (shard, records) in grouped {
         let mut urls: HashMap<String, String> = HashMap::new();
@@ -1319,6 +1337,10 @@ fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &
             sig_buf.push('\x1f');
         }
         let sig = fnv1a_hash(sig_buf.as_bytes());
+        build_sig.push_str(&shard);
+        build_sig.push('\x1f');
+        build_sig.push_str(&format!("{:016x}", sig));
+        build_sig.push('\x1e');
         let safe = shard.replace('/', "_");
         let sig_path = cache_sigs.join(format!("{}.sig", safe));
         let shard_path = defs_root.join(format!("{}.json", shard));
@@ -1350,31 +1372,25 @@ fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &
             let _ = fs::write(&sig_path, format!("{:016x}\n", sig));
         }
 
-        for key in order {
-            keys.entry(key).or_insert_with(|| shard.clone());
-        }
         shard_names.push(shard);
     }
 
-    let mut manifest = String::from("{\n  \"version\": 1,\n  \"shards\": [");
+    // Manifests used to embed a `key -> shard` map, which grew to hundreds of
+    // kilobytes on large wikis and delayed opening the graph. Shards are now
+    // located deterministically with FNV-1a in the client, so only the shard
+    // list is needed. `build` lets clients cache shards safely.
+    let build_hash = fnv1a_hash(build_sig.as_bytes());
+    let mut manifest = format!(
+        "{{\n  \"version\": 3,\n  \"build\": \"{:016x}\",\n  \"shardCount\": 64,\n  \"hash\": \"fnv1a64\",\n  \"shards\": [",
+        build_hash
+    );
     for (i, shard) in shard_names.iter().enumerate() {
         if i > 0 {
             manifest.push(',');
         }
         manifest.push_str(&format!("\"{}\"", json_escape(shard)));
     }
-    manifest.push_str("],\n  \"keys\": {");
-    for (i, (key, shard)) in keys.iter().enumerate() {
-        if i > 0 {
-            manifest.push(',');
-        }
-        manifest.push_str(&format!(
-            "\n    \"{}\": \"{}\"",
-            json_escape(key),
-            json_escape(shard)
-        ));
-    }
-    manifest.push_str("\n  }\n}\n");
+    manifest.push_str("]\n}\n");
     write_if_changed(path, &manifest);
     write_if_changed(&cache_dir.join("rust_defs_manifest.json"), &manifest);
     println!("wiki:success: Generated sharded defs index -> {}", defs_root.display());
@@ -1414,6 +1430,7 @@ fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &
     }
 
     let mut shard_names: Vec<String> = Vec::new();
+    let mut build_sig = String::from("defs-manifest-v3\x1f");
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
 
     for (shard, unique) in grouped {
@@ -1437,6 +1454,10 @@ fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &
             sig_buf.push('\x1e');
         }
         let sig = fnv1a_hash(sig_buf.as_bytes());
+        build_sig.push_str(&shard);
+        build_sig.push('\x1f');
+        build_sig.push_str(&format!("{:016x}", sig));
+        build_sig.push('\x1e');
         let safe = shard.replace('/', "_");
         let sig_path = cache_sigs.join(format!("{}.sig", safe));
         let shard_path = refs_root.join(format!("{}.json", shard));

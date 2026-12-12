@@ -178,6 +178,58 @@ pub fn char_len(s: &str) -> usize {
     s.chars().count()
 }
 
+/// Produce a compact, whitespace-normalized text blob for the client-side
+/// search index. Wiki references collapse to their label, emphasis/code
+/// markers are removed, and the result is capped to `max` characters. Search
+/// only needs enough context to match a query; keeping whole pages and raw
+/// markup in the shards makes the index several times larger than necessary.
+pub fn compact_search_text(input: &str, max: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max.saturating_mul(2)));
+    let mut rem = input;
+    while let Some(i1) = rem.find("{{") {
+        out.push_str(&rem[..i1]);
+        let rest = &rem[i1 + 2..];
+        if let Some(i2) = rest.find("}}") {
+            let inner = rest[..i2].trim();
+            // `{{page:slug:Label}}`, `{{topic:ref:Label}}`, ...: keep the
+            // human-readable label (text after the last colon).
+            if let Some(colon) = inner.rfind(':') {
+                let label = inner[colon + 1..].trim();
+                if !label.is_empty() {
+                    out.push(' ');
+                    out.push_str(label);
+                    out.push(' ');
+                }
+            }
+            rem = &rest[i2 + 2..];
+        } else {
+            out.push_str("{{");
+            rem = rest;
+        }
+    }
+    out.push_str(rem);
+
+    let mut collapsed = String::with_capacity(out.len());
+    let mut last_space = true;
+    for ch in out.chars() {
+        // Only inline-code backticks are dropped; other punctuation is kept so
+        // terms such as `C++` or `a_b` remain searchable.
+        if ch == '`' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            last_space = false;
+        }
+    }
+    collapsed.trim().chars().take(max).collect()
+}
+
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1109,6 +1161,19 @@ fn extract_quoted_field(s: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_search_text_keeps_labels_and_caps_length() {
+        let text = compact_search_text(
+            "A {{def:math.group:Group}} is a set.\n\n   `code` C++ a_b",
+            80,
+        );
+        assert!(text.contains("Group"));
+        assert!(text.contains("C++"));
+        assert!(text.contains("a_b"));
+        assert!(!text.contains("{{"));
+        assert!(text.len() <= 80);
+    }
 
     #[test]
     fn inline_latex_closes_span_right_after_svg() {

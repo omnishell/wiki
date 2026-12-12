@@ -1,7 +1,8 @@
 use crate::diagram::render_diagram;
 use crate::model::{
-    char_len, fnv1a_hash, get_or_render_latex, get_style_attr, html_escape, json_escape,
-    resolve_wiki_ref, slugify, strip_quotes, CachedBlock, DefRecord, RefRecord, RenderState,
+    char_len, compact_search_text, fnv1a_hash, get_or_render_latex, get_style_attr,
+    html_escape, json_escape, resolve_wiki_ref, slugify, strip_quotes, CachedBlock, DefRecord,
+    RefRecord, RenderState,
 };
 use crate::parser::{parse_block_field, parse_inline_code_only};
 use std::collections::{HashMap, HashSet};
@@ -309,11 +310,18 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     }
 
     for k in &block_keys {
-        if matches!(k.as_str(), "__id__" | "__context__" | "__entry__") {
+        if matches!(
+            k.as_str(),
+            "__id__" | "__context__" | "__entry__" | "related" | "__refs__" | "diagrams"
+        ) {
             continue;
         }
         let orig_v = block_vals.get(k).map(|s| s.as_str()).unwrap_or("");
-        let _ = write!(json_s, ",\"{}\":\"{}\"", k, json_escape(orig_v));
+        // Search shards keep a compact text version of each field. Raw wiki
+        // markup (long cross-references, emphasis, whitespace) made them much
+        // larger than needed and the search UI only displays the title.
+        let search_v = compact_search_text(orig_v, 1000);
+        let _ = write!(json_s, ",\"{}\":\"{}\"", k, json_escape(&search_v));
 
         let dk_raw = display_keys.get(k).map(|s| s.as_str()).unwrap_or("");
         if dk_raw.is_empty() {
