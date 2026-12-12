@@ -28,6 +28,9 @@ pub struct Config {
     pub build_year: String,
     pub build_now: String,
     pub build_date_iso: String,
+    pub export_target: String,
+    pub export_format: String,
+    pub export_out: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +97,7 @@ pub struct PageRenderOutput {
     pub scope_sig: u64,
     pub scopes: Vec<String>,
     pub defs: Vec<DefRecord>,
+    pub refs: Vec<RefRecord>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +105,18 @@ pub struct DefRecord {
     pub ref_key: String,
     pub url: String,
     pub related: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RefRecord {
+    pub ref_key: String,
+    pub url: String,
+    pub title: String,
+    pub authors: String,
+    pub date: String,
+    pub desc: String,
+    pub links: String,
+    pub bibtex: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +141,7 @@ pub struct RenderState<'a> {
     pub list_html_map: HashMap<String, String>,
     pub page_title_keys: HashMap<String, String>,
     pub defs: Vec<DefRecord>,
+    pub refs: Vec<RefRecord>,
     pub block_cache_in: HashMap<u64, CachedBlock>,
     pub block_cache_out: HashMap<u64, CachedBlock>,
 }

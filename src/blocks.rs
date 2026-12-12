@@ -1,7 +1,7 @@
 use crate::diagram::render_diagram;
 use crate::model::{
     char_len, fnv1a_hash, get_or_render_latex, get_style_attr, html_escape, json_escape,
-    resolve_wiki_ref, slugify, strip_quotes, CachedBlock, DefRecord, RenderState,
+    resolve_wiki_ref, slugify, strip_quotes, CachedBlock, DefRecord, RefRecord, RenderState,
 };
 use crate::parser::{parse_block_field, parse_inline_code_only};
 use std::collections::{HashMap, HashSet};
@@ -247,12 +247,43 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     }
 
     let mut html_out = String::with_capacity(512);
+    let ref_attr = if bname == "ref" {
+        format!(" data-ref-key=\"{}\"", json_escape(&ref_key))
+    } else {
+        String::new()
+    };
     html_out.push_str(&format!(
-        "<block id=\"{}\" class=\"block-{}\">\n    <fields id=\"fields-{}-{}\" class=\"fields-{}\">\n",
-        anchor_id, bname, bname, anchor_id_slug, bname
+        "<block id=\"{}\" class=\"block-{}\"{}>\n    <fields id=\"fields-{}-{}\" class=\"fields-{}\">\n",
+        anchor_id, bname, ref_attr, bname, anchor_id_slug, bname
     ));
 
     let page_url = format!("/{}.html#{}", state.pagename.replace('.', "/"), anchor_id);
+    if bname == "ref" {
+        let title = block_vals
+            .get("ref")
+            .or_else(|| block_vals.get("title"))
+            .cloned()
+            .unwrap_or_default();
+        let authors = block_vals
+            .get("authors")
+            .or_else(|| block_vals.get("author"))
+            .cloned()
+            .unwrap_or_default();
+        let date = block_vals.get("date").cloned().unwrap_or_default();
+        let desc = block_vals.get("desc").cloned().unwrap_or_default();
+        let links = block_vals.get("links").cloned().unwrap_or_default();
+        let bibtex = build_bibtex(&ref_key, &title, &authors, &date, &desc, &links);
+        state.refs.push(RefRecord {
+            ref_key: ref_key.clone(),
+            url: page_url.clone(),
+            title,
+            authors,
+            date,
+            desc,
+            links,
+            bibtex,
+        });
+    }
     let mut def_record: Option<DefRecord> = None;
     if bname == "def" {
         let raw_id = block_vals
@@ -576,6 +607,85 @@ fn read_block_cache(path: &std::path::Path) -> Option<CachedBlock> {
         list_html,
         title_key,
     })
+}
+
+fn bibtex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '&' => out.push_str("\\&"),
+            '%' => out.push_str("\\%"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn first_link_url(links: &str) -> String {
+    if let Some(i) = links.find("](") {
+        let rest = &links[i + 2..];
+        if let Some(j) = rest.find(')') {
+            return rest[..j].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_year(date: &str) -> String {
+    let bytes = date.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            return date[i..i + 4].to_string();
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+fn build_bibtex(
+    ref_key: &str,
+    title: &str,
+    authors: &str,
+    date: &str,
+    desc: &str,
+    links: &str,
+) -> String {
+    let mut key = ref_key.replace(['/', '.'], "-");
+    if key.is_empty() {
+        key.push_str("ref");
+    }
+    let mut out = format!("@misc{{{},\n", key);
+    let author_list = authors
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    if !author_list.is_empty() {
+        out.push_str(&format!("  author = {{{}}},\n", bibtex_escape(&author_list)));
+    }
+    if !title.is_empty() {
+        out.push_str(&format!("  title = {{{}}},\n", bibtex_escape(title)));
+    }
+    let year = extract_year(date);
+    if !year.is_empty() {
+        out.push_str(&format!("  year = {{{}}},\n", year));
+    }
+    if !desc.is_empty() {
+        out.push_str(&format!("  note = {{{}}},\n", bibtex_escape(desc)));
+    }
+    let url = first_link_url(links);
+    if !url.is_empty() {
+        out.push_str(&format!("  url = {{{}}},\n", url));
+    }
+    out.push_str("}\n");
+    out
 }
 
 fn apply_def_hook(

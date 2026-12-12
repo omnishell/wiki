@@ -7,6 +7,7 @@
 ## Key Features
 
 - **Incremental & Parallel Builds (`wiki build`)**: Tracks page source fingerprints (mtime, size, and content hash), a content dependency graph (menus, listings, block listings, references), template tree fingerprints, and static/asset fingerprints in the cache directory (`.cache/` inside the output directory by default). Only changed pages and their dependents are re-rendered, across configurable parallel worker jobs (`-j|--jobs`). A single page can be compiled on the fly with `wiki build <wiki>.<page>`.
+- **Markdown & LaTeX Export (`wiki export`)**: Converts single `.wiki`/`.md` pages or whole content directories to plain Markdown or standalone LaTeX documents (`-t|--to markdown|latex`), preserving frontmatter, headings, lists, math, semantic blocks, and cross-references, without needing a site build.
 - **HTML Minification**: Generated HTML is minified by default while preserving whitespace-sensitive content such as `pre`, `code`, `script`, `style`, `textarea`, `svg`, and `math`. Use `--no-minify` to keep the generated HTML readable for debugging.
 - **Rich Academic & Technical Markup**:
   - Inline (`$...$`) and display (`$$...$$`) LaTeX math compiled via `bin/latex`.
@@ -159,6 +160,34 @@ The incremental build records how each page depends on other content:
 The graph is stored in `rust_deps.cache` inside the cache directory. Deleting that file forces dependency metadata to be rebuilt on the next build.
 
 Builds reuse page sources across metadata scanning, LaTeX prewarming, and rendering, and layout includes are expanded once per template instead of once per page. Full-build metadata caching groups references by page in a single pass. Rendered page bodies and final HTML are cached per page and reused when the source content, layout version, and dependency signatures are unchanged. A lightweight source-tree fingerprint lets unchanged builds return before scanning or parsing anything. Output files are not rewritten when their cached HTML signature still matches, which makes warm `--rebuild` runs near-instant. Set `WIKI_TIMINGS=1` to print the time spent in each build phase.
+
+### Exporting to Markdown & LaTeX (`wiki export`)
+
+`.wiki` pages can be exported to plain Markdown or to standalone LaTeX without building the site:
+
+```bash
+# Single page (paths are resolved relative to the wiki's content directory)
+wiki export notes/intro.wiki -t markdown
+wiki export notes/intro.wiki -t latex -o intro.tex
+
+# A whole directory, recursively (the hierarchy is preserved)
+wiki export notes -t markdown -o notes-md
+wiki export notes -t latex -o notes-tex
+
+# Registered pages can be addressed with wiki[.<page>] notation
+wiki export mywiki.notes.intro --to markdown
+
+# Pick a registered wiki explicitly and choose the output location
+wiki export /abs/path/to/content/notes -t latex -o out -w mywiki
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `-t, --to <markdown\|latex>` | Target format (aliases: `md`, `tex`). Defaults to `markdown`. |
+| `-o, --out <dir\|file>` | Output directory, or a single output file for a one-page export. Defaults to `export/`. |
+| `-w, --wiki <wiki_name>` | Registered wiki used for authors, external refs, custom blocks, and the content directory. |
+
+The exporter reads the page source directly, so it works without a prior build. Frontmatter is preserved in Markdown output and becomes `\title`/`\author` in LaTeX; `{{ block.globals }}` metadata is merged with it. Headings, emphasis, underline, inline code, lists, links, math (`$...$`, `$$...$$`), and the `def`, `table`, `code`, `quote`, `tex`, `plain`/`pre`, `image`, `hide`, `diagram`, `ref` blocks are converted. Cross-references (`{{page:...}}`, `{{def:...}}`, `{{<topic>:<ref>}}`, `{{#anchor}}`, `{{=anchor}}`, `{{ author ... }}`) become links or labels in the target format, `{{ toc }}` becomes a Markdown list or `\tableofcontents`, and `.md`/`.html` link targets are rewritten to the exported extension. Layout containers (`row`, `grid`, `carousel`, `card`, `text`, `buttons`) are flattened to their textual content, `globals`/`comment` blocks are dropped, and the default `export/` directory receives the converted tree.
 
 ---
 
@@ -347,7 +376,7 @@ Blocks use `{{ block.<type> }}` to open and `{{ block.end }}` to close. Fields a
        return n if n < 2 else fib(n - 1) + fib(n - 2)
    {{ block.end }}
    ```
-   Use `numbered=true` for line numbers. A missing language (or `lang=plaintext` / `lang=none`) renders without syntax highlighting.
+   Use `numbered=true` for line numbers. A missing language (or `lang=plaintext` / `lang=none`) renders without syntax highlighting. Fenced code (```` ```lang ```` ... ```` ``` ````) is also supported and is mapped to `code` blocks by `wiki export`.
 6. **TeX, Plain & Preformatted Blocks**:
    - `{{ block.tex }} ... {{ block.end }}` renders LaTeX to SVG.
    - `{{ block.plain }} ... {{ block.end }}` emits raw content with preserved whitespace.

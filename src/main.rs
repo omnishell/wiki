@@ -2,6 +2,7 @@ mod blocks;
 mod bundle;
 mod deps;
 mod diagram;
+mod export;
 mod minify;
 mod model;
 mod parser;
@@ -10,7 +11,7 @@ mod template;
 use model::{
     fnv1a_hash, json_escape, load_omni_env, render_latex_expr, scan_page_metadata_and_refs,
     slugify, sort_page_hierarchy, split_num_prefix, Config, DefRecord, PageMeta,
-    PageRenderOutput, RenderState, WikiContext,
+    PageRenderOutput, RefRecord, RenderState, WikiContext,
 };
 use parser::parse_page_body;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -24,6 +25,22 @@ use template::{build_default_menu_html, build_featured_html, render_template};
 
 fn main() {
     let cfg = parse_cli();
+    if !cfg.export_target.is_empty() {
+        let config_path = find_arg_val("--config");
+        let omni = if let Some(cfg_file) = config_path.as_deref() {
+            load_omni_env(Path::new(cfg_file))
+        } else {
+            Default::default()
+        };
+        let ok = export::run(
+            &cfg,
+            &omni,
+            &cfg.export_target,
+            &cfg.export_format,
+            &cfg.export_out,
+        );
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     let _ = fs::create_dir_all(&cfg.cache_dir);
     let _ = fs::create_dir_all(&cfg.build_dir);
 
@@ -144,6 +161,8 @@ fn main() {
             && cfg.cache_dir.join("search_shards").is_dir()
             && cfg.cache_dir.join("rust_defs_manifest.json").is_file()
             && cfg.cache_dir.join("defs_shards").is_dir()
+            && cfg.cache_dir.join("rust_refs_manifest.json").is_file()
+            && cfg.cache_dir.join("refs_shards").is_dir()
             && (cfg.domain.is_empty() || cfg.cache_dir.join("rust_sitemap.xml").is_file())
         {
             let outputs_complete = cached_deps.pages.keys().all(|slug| {
@@ -152,6 +171,7 @@ fn main() {
                     .is_file()
             }) && cfg.build_dir.join("index.json").is_file()
                 && cfg.build_dir.join("defs.json").is_file()
+                && cfg.build_dir.join("refs.json").is_file()
                 && (cfg.domain.is_empty() || cfg.build_dir.join("sitemap.xml").is_file());
 
             if outputs_complete && !force_restore {
@@ -728,6 +748,7 @@ fn main() {
     // 12. Merge search index & defs.json in memory
     let mut merged_shards: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut defs_records: Vec<DefRecord> = Vec::new();
+    let mut refs_records: Vec<RefRecord> = Vec::new();
     let mut fresh_map: HashMap<String, PageRenderOutput> = rendered_outputs
         .into_inner()
         .unwrap()
@@ -749,7 +770,8 @@ fn main() {
                 block_title_keys.entry(k).or_insert(tk);
             }
             defs_records.extend(fresh.defs);
-        } else if let Some((entries, tkeys, defs)) =
+            refs_records.extend(fresh.refs);
+        } else if let Some((entries, tkeys, defs, refs)) =
             read_page_idx_cache(&ctx.cfg.cache_dir, p)
         {
             for (k, v) in entries {
@@ -762,6 +784,7 @@ fn main() {
                 block_title_keys.entry(k).or_insert(tk);
             }
             defs_records.extend(defs);
+            refs_records.extend(refs);
         }
     }
 
@@ -769,10 +792,12 @@ fn main() {
     std::thread::scope(|s| {
         let search_path = ctx.cfg.build_dir.join("index.json");
         let defs_path = ctx.cfg.build_dir.join("defs.json");
+        let refs_path = ctx.cfg.build_dir.join("refs.json");
         let cache_dir = &ctx.cfg.cache_dir;
         let use_cache = true;
         s.spawn(move || write_search_index_json(&search_path, cache_dir, use_cache, &merged_shards));
         s.spawn(move || write_defs_index_json(&defs_path, cache_dir, use_cache, &defs_records));
+        s.spawn(move || write_refs_index_json(&refs_path, cache_dir, use_cache, &refs_records));
         write_sitemap_xml(&ctx);
     });
     mark!("outputs");
@@ -845,6 +870,7 @@ fn render_single_page(
         list_html_map: HashMap::new(),
         page_title_keys: HashMap::new(),
         defs: Vec::new(),
+        refs: Vec::new(),
         block_cache_in: HashMap::new(),
         block_cache_out: HashMap::new(),
     };
@@ -929,6 +955,7 @@ fn render_single_page(
             scope_sig: rendered.scope_sig,
             scopes: rendered.scopes,
             defs: state.defs,
+            refs: state.refs,
         })
     }
 }
@@ -1336,6 +1363,133 @@ fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &
     write_if_changed(&cache_dir.join("rust_defs_manifest.json"), &manifest);
     println!("wiki:success: Generated sharded defs index -> {}", defs_root.display());
 }
+fn ref_shard_id(key: &str) -> String {
+    let shard = fnv1a_hash(key.as_bytes()) % 64;
+    format!("shard-{:03}", shard)
+}
+
+fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &[RefRecord]) {
+    let Some(build_root) = path.parent() else {
+        return;
+    };
+    let refs_root = build_root.join("refs");
+    let cache_shards = cache_dir.join("refs_shards");
+    let cache_sigs = cache_dir.join("refs_sigs");
+    let _ = fs::create_dir_all(&refs_root);
+    let _ = fs::create_dir_all(&cache_shards);
+    let _ = fs::create_dir_all(&cache_sigs);
+    let layout_path = cache_dir.join("rust_refs_shard_layout");
+    let layout = "fixed-64-v1";
+    if fs::read_to_string(&layout_path).unwrap_or_default().trim() != layout {
+        remove_json_files(&refs_root);
+        remove_json_files(&cache_shards);
+        let _ = fs::remove_dir_all(&cache_sigs);
+        let _ = fs::create_dir_all(&cache_sigs);
+        let _ = fs::write(&layout_path, format!("{}\n", layout));
+    }
+
+    let mut grouped: BTreeMap<String, BTreeMap<String, &RefRecord>> = BTreeMap::new();
+    for r in refs {
+        grouped
+            .entry(ref_shard_id(&r.ref_key))
+            .or_default()
+            .entry(r.ref_key.clone())
+            .or_insert(r);
+    }
+
+    let mut shard_names: Vec<String> = Vec::new();
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+
+    for (shard, unique) in grouped {
+        let mut sig_buf = String::from("refs-shard-v1\x1f");
+        for (key, r) in &unique {
+            sig_buf.push_str(key);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.url);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.title);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.authors);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.date);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.desc);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.links);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(&r.bibtex);
+            sig_buf.push('\x1e');
+        }
+        let sig = fnv1a_hash(sig_buf.as_bytes());
+        let safe = shard.replace('/', "_");
+        let sig_path = cache_sigs.join(format!("{}.sig", safe));
+        let shard_path = refs_root.join(format!("{}.json", shard));
+        let cache_shard_path = cache_shards.join(format!("{}.json", shard));
+        let sig_matches = use_cache
+            && fs::read_to_string(&sig_path)
+                .map(|old| old.trim() == format!("{:016x}", sig))
+                .unwrap_or(false)
+            && shard_path.is_file();
+
+        if !sig_matches {
+            let mut out = String::from("{");
+            for (i, (key, r)) in unique.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "\n  \"{}\": {{ \"url\": \"{}\", \"title\": \"{}\", \"authors\": \"{}\", \"date\": \"{}\", \"desc\": \"{}\", \"links\": \"{}\", \"bibtex\": \"{}\" }}",
+                    json_escape(key),
+                    json_escape(&r.url),
+                    json_escape(&r.title),
+                    json_escape(&r.authors),
+                    json_escape(&r.date),
+                    json_escape(&r.desc),
+                    json_escape(&r.links),
+                    json_escape(&r.bibtex)
+                ));
+            }
+            out.push_str("\n}\n");
+            write_if_changed(&shard_path, &out);
+            write_if_changed(&cache_shard_path, &out);
+            let _ = fs::write(&sig_path, format!("{:016x}\n", sig));
+        }
+
+        for key in unique.keys() {
+            keys.entry(key.clone()).or_insert_with(|| shard.clone());
+        }
+        shard_names.push(shard);
+    }
+
+    let mut manifest = String::from("{\n  \"version\": 1,\n  \"shards\": [");
+    for (i, shard) in shard_names.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(&format!("\"{}\"", json_escape(shard)));
+    }
+    manifest.push_str("],\n  \"keys\": {");
+    for (i, (key, shard)) in keys.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(&format!(
+            "\n    \"{}\": \"{}\"",
+            json_escape(key),
+            json_escape(shard)
+        ));
+    }
+    manifest.push_str("\n  }\n}\n");
+    write_if_changed(path, &manifest);
+    if use_cache {
+        write_if_changed(&cache_dir.join("rust_refs_manifest.json"), &manifest);
+    }
+    println!(
+        "wiki:success: Generated sharded refs index -> {}",
+        refs_root.display()
+    );
+}
+
 fn write_sitemap_xml(ctx: &WikiContext) {
     if ctx.cfg.domain.is_empty() {
         return;
@@ -1482,6 +1636,8 @@ fn collect_wiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn clear_all_caches(cfg: &Config) {
     let _ = fs::remove_dir_all(cfg.cache_dir.join("defs_shards"));
     let _ = fs::remove_dir_all(cfg.cache_dir.join("defs_sigs"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("refs_shards"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("refs_sigs"));
     let _ = fs::remove_dir_all(cfg.cache_dir.join("search_shards"));
     let _ = fs::remove_dir_all(cfg.cache_dir.join("block_html"));
     let _ = fs::remove_dir_all(cfg.cache_dir.join("lists"));
@@ -1508,6 +1664,8 @@ fn clear_all_caches(cfg: &Config) {
                 | "rust_defs.json"
                 | "rust_defs_manifest.json"
                 | "rust_defs_shard_layout"
+                | "rust_refs_manifest.json"
+                | "rust_refs_shard_layout"
                 | "rust_index.json"
                 | "rust_search_manifest.json"
                 | "rust_sitemap.xml"
@@ -1618,6 +1776,17 @@ fn restore_cached_site(cfg: &Config, dep_cache: &deps::DepCache) -> bool {
     let defs_dir = cfg.build_dir.join("defs");
     let cache_defs = cfg.cache_dir.join("defs_shards");
     if cache_defs.is_dir() && copy_dir_recursive(&cache_defs, &defs_dir).is_err() {
+        return false;
+    }
+    let refs_target = cfg.build_dir.join("refs.json");
+    if !refs_target.is_file()
+        && fs::copy(cfg.cache_dir.join("rust_refs_manifest.json"), &refs_target).is_err()
+    {
+        return false;
+    }
+    let refs_dir = cfg.build_dir.join("refs");
+    let cache_refs = cfg.cache_dir.join("refs_shards");
+    if cache_refs.is_dir() && copy_dir_recursive(&cache_refs, &refs_dir).is_err() {
         return false;
     }
     let lists_dir = cfg.build_dir.join("lists");
@@ -2100,6 +2269,17 @@ fn write_page_idx_cache(cache_dir: &Path, out: &PageRenderOutput) {
             def.ref_key, def.url, related
         ));
     }
+    for r in &out.refs {
+        let title = r.title.replace('\n', "\x01");
+        let authors = r.authors.replace('\n', "\x01");
+        let desc = r.desc.replace('\n', "\x01");
+        let links = r.links.replace('\n', "\x01");
+        let bibtex = r.bibtex.replace('\n', "\x01");
+        buf.push_str(&format!(
+            "REF\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\x1F{}\n",
+            r.ref_key, r.url, title, authors, r.date, desc, links, bibtex
+        ));
+    }
     let _ = fs::write(p, buf);
 }
 
@@ -2110,13 +2290,38 @@ fn read_page_idx_cache(
     BTreeMap<String, String>,
     HashMap<String, String>,
     Vec<DefRecord>,
+    Vec<RefRecord>,
 )> {
     let p = cache_dir.join(format!("{}_rust.idx", slug));
     let text = fs::read_to_string(p).ok()?;
     let mut entries = BTreeMap::new();
     let mut tkeys = HashMap::new();
     let mut defs = Vec::new();
+    let mut refs = Vec::new();
     for line in text.lines() {
+        if line.starts_with("REF\x1F") {
+            let mut sp = line.splitn(9, '\x1F');
+            let _ = sp.next();
+            let Some(ref_key) = sp.next() else { continue };
+            let Some(url) = sp.next() else { continue };
+            let Some(title) = sp.next() else { continue };
+            let Some(authors) = sp.next() else { continue };
+            let Some(date) = sp.next() else { continue };
+            let Some(desc) = sp.next() else { continue };
+            let Some(links) = sp.next() else { continue };
+            let Some(bibtex) = sp.next() else { continue };
+            refs.push(RefRecord {
+                ref_key: ref_key.to_string(),
+                url: url.to_string(),
+                title: title.replace('\x01', "\n"),
+                authors: authors.replace('\x01', "\n"),
+                date: date.to_string(),
+                desc: desc.replace('\x01', "\n"),
+                links: links.replace('\x01', "\n"),
+                bibtex: bibtex.replace('\x01', "\n"),
+            });
+            continue;
+        }
         let mut sp = line.splitn(4, '\x1F');
         match (sp.next(), sp.next(), sp.next(), sp.next()) {
             (Some("TK"), Some(k), Some(tk), _) => {
@@ -2135,7 +2340,7 @@ fn read_page_idx_cache(
             _ => {}
         }
     }
-    Some((entries, tkeys, defs))
+    Some((entries, tkeys, defs, refs))
 }
 
 fn html_cache_has_sig(path: &Path, expected_sig: u64) -> bool {
@@ -2261,6 +2466,9 @@ fn parse_cli() -> Config {
     let mut hard_cache = false;
     let mut force_restore = false;
     let mut minify_html = true;
+    let mut export_target = String::new();
+    let mut export_format = String::new();
+    let mut export_out = String::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -2347,6 +2555,18 @@ fn parse_cli() -> Config {
             "--config" if i + 1 < args.len() => {
                 i += 2;
             }
+            "--export" if i + 1 < args.len() => {
+                export_target = args[i + 1].clone();
+                i += 2;
+            }
+            "--format" if i + 1 < args.len() => {
+                export_format = args[i + 1].clone();
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                export_out = args[i + 1].clone();
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -2380,6 +2600,9 @@ fn parse_cli() -> Config {
         build_year,
         build_now,
         build_date_iso,
+        export_target,
+        export_format,
+        export_out,
     }
 }
 

@@ -94,6 +94,7 @@ COMMANDS:
     author new/set           <author> -w/--wiki <wiki> -n/--name <name> -u/--url <url>
     author rm                <author>
     build                    <wiki>[.<page>] [--rebuild] [--hard] [--cold] [--minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
+    export                   <file/dir|wiki[.<page>]> [-t/--to markdown|latex] [-o/--out <dir|file>] [-w/--wiki <wiki>]
     serve                    <wiki> [-p/--port <port>]
 FLAGS:
   -h, --help    Show this help""" >&2
@@ -573,6 +574,166 @@ FLAGS:
         "$builder_bin" "${builder_args[@]}"
     }   
 
+    __wiki__._export_conf() {
+        # Print "content<TAB>path<TAB>domain" for a registered wiki.
+        local w_name="$1" cfg pair k v c_cont="" c_path="" c_domain=""
+        cfg="${WIKI_VARS[$w_name]:-}"
+        local OIFS="$IFS"; IFS=','
+        for pair in $cfg; do
+            k="${pair%%:*}" v="${pair#*:}"
+            case "$k" in
+                content) c_cont="$v" ;;
+                path) c_path="$v" ;;
+                domain|url) c_domain="$v" ;;
+            esac
+        done
+        IFS="$OIFS"
+        printf '%s\t%s\t%s\n' "$c_cont" "$c_path" "$c_domain"
+    }
+
+    __wiki__.export() {
+        declare -p WIKIS >/dev/null 2>&1 || declare -g -a WIKIS=()
+
+        local target="" to="markdown" out="" w_name=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -t|--to|--format|--type) to="${2:-}"; shift 2 ;;
+                --to=*) to="${1#*=}"; shift ;;
+                -o|--out|--output) out="${2:-}"; shift 2 ;;
+                --out=*|--output=*) out="${1#*=}"; shift ;;
+                -w|--wiki) w_name="${2:-}"; shift 2 ;;
+                --wiki=*) w_name="${1#*=}"; shift ;;
+                -h|--help)
+                    cat >&2 <<'EOF'
+USAGE:
+    wiki export <file/dir|wiki[.<page>]> [-t/--to <markdown|latex>] [-o/--out <dir|file>] [-w/--wiki <wiki>]
+
+EXAMPLES:
+    wiki export notes/intro.wiki -t markdown
+    wiki export notes -t latex -o notes-tex
+    wiki export mywiki.notes.intro --to markdown
+EOF
+                    return 0 ;;
+                --) shift; [[ -z "$target" && $# -gt 0 ]] && { target="$1"; shift; } ;;
+                -*) shift ;;
+                *) [[ -z "$target" ]] && target="$1"; shift ;;
+            esac
+        done
+
+        if [[ -z "$target" ]]; then
+            __log "Missing export target (file, directory, or wiki[.<page>])." -t error -l wiki
+            return 1
+        fi
+        case "$to" in
+            markdown|md|mdown|mkd|latex|tex) ;;
+            *)
+                __log "Unknown export format '$to'. Use 'markdown' or 'latex'." -t error -l wiki
+                return 1 ;;
+        esac
+
+        # Locate the wiki that owns the target: either an explicit -w/--wiki, a
+        # target inside a registered content directory, or wiki[.page] notation.
+        local SOURCEDIR="" W_PATH="" domain=""
+        local candidate content c_path c_domain target_path target_slug
+        target_path="${target//\\//}"
+
+        if [[ -z "$w_name" && "$target_path" != /* ]]; then
+            local abs_target="$PWD/$target_path"
+            for candidate in "${WIKIS[@]}"; do
+                IFS=$'\t' read -r content c_path c_domain < <(__wiki__._export_conf "$candidate")
+                if [[ -n "$content" && ( "$abs_target" == "$content" || "$abs_target" == "$content"/* ) ]]; then
+                    w_name="$candidate"
+                    break
+                fi
+            done
+        fi
+
+        if [[ -z "$w_name" ]]; then
+            target_slug="${target_path%.*}"
+            target_slug="${target_slug//\//.}"
+            for candidate in "${WIKIS[@]}"; do
+                IFS=$'\t' read -r content c_path c_domain < <(__wiki__._export_conf "$candidate")
+                [[ -n "$content" ]] || continue
+                if [[ "$target_path" == "$candidate" || "$target_path" == "$candidate".* \
+                    || -e "$content/$target_path" \
+                    || -e "$content/${target_slug//.//}.wiki" \
+                    || -e "$content/${target_slug//.//}.md" ]]; then
+                    w_name="$candidate"
+                    break
+                fi
+            done
+        fi
+
+        # Fall back to the only registered wiki when it is unambiguous.
+        if [[ -z "$w_name" && ${#WIKIS[@]} -eq 1 ]]; then
+            w_name="${WIKIS[0]}"
+        fi
+
+        if [[ -n "$w_name" ]]; then
+            IFS=$'\t' read -r SOURCEDIR W_PATH domain < <(__wiki__._export_conf "$w_name")
+        fi
+
+        # Translate "wiki.page.slug" and bare page slugs to source-relative paths.
+        local export_target="$target_path"
+        if [[ -n "$w_name" && "$target_path" == "$w_name".* ]]; then
+            export_target="${target_path#${w_name}.}"
+        elif [[ -n "$w_name" && -n "$SOURCEDIR" && "$target_path" == "$w_name" ]]; then
+            # "wiki export <wiki>" exports the whole content tree.
+            export_target="$SOURCEDIR"
+        fi
+        if [[ -n "$SOURCEDIR" && "$export_target" != /* \
+            && ! -e "$export_target" && ! -e "$SOURCEDIR/$export_target" ]]; then
+            local slug_path="${export_target//.//}"
+            if [[ -f "$SOURCEDIR/${slug_path}.wiki" || -f "$SOURCEDIR/${slug_path}.md" ]]; then
+                export_target="$slug_path"
+            fi
+        fi
+
+        local builder_bin="$_WIKI_DIR/bin/builder"
+        if [[ -f "$builder_bin" && ! -x "$builder_bin" ]]; then
+            chmod +x "$builder_bin" 2>/dev/null || true
+        fi
+        if [[ ! -x "$builder_bin" ]]; then
+            __wiki__.compile || return 1
+        fi
+
+        local cfg_tmp
+        cfg_tmp="$(mktemp "${TMPDIR:-/tmp}/wiki-export.XXXXXX")" || return 1
+        {
+            for k in "${!WIKI_BLOCKS[@]}"; do printf "BLOCK\t%s\t%s\n" "$k" "${WIKI_BLOCKS[$k]}"; done
+            if [[ -n "$w_name" ]]; then
+                for k in "${!WIKI_AUTHORS[@]}"; do
+                    [[ "$k" == "${w_name}::"* ]] && printf "AUTHOR\t%s\t%s\n" "${k#${w_name}::}" "${WIKI_AUTHORS[$k]}"
+                done
+            fi
+            for k in "${!WIKI_TEMPLATE_VARS[@]}"; do printf "TMPL\t%s\t%s\n" "$k" "${WIKI_TEMPLATE_VARS[$k]}"; done
+            for k in "${!WIKI_REFS[@]}"; do
+                local rv="${WIKI_REFS[$k]}"
+                if [[ "$rv" == http://* || "$rv" == https://* ]]; then
+                    printf "REF\t%s\t%s\n" "$k" "$rv"
+                fi
+            done
+            if declare -p WIKI_FEATURED >/dev/null 2>&1; then
+                printf "FEATURED\t%s\n" "${WIKI_FEATURED[*]}"
+            fi
+        } > "$cfg_tmp"
+
+        local -a export_args=(
+            --export "$export_target"
+            --format "$to"
+            --config "$cfg_tmp"
+        )
+        [[ -n "$w_name" ]] && export_args+=(--wiki "$w_name")
+        [[ -n "$SOURCEDIR" ]] && export_args+=(--source "$SOURCEDIR")
+        [[ -n "$out" ]] && export_args+=(--out "$out")
+        [[ -n "$domain" ]] && export_args+=(--domain "$domain")
+
+        "$builder_bin" "${export_args[@]}"
+        local rc=$?
+        rm -f "$cfg_tmp"
+        return $rc
+    }
+
     __wiki__.compile() {
         mkdir -p "$_WIKI_DIR/bin"
         if [[ -f "$_WIKI_DIR/src/main.rs" ]]; then
@@ -732,6 +893,7 @@ FLAGS:
             block) __wiki__.block "$@" ;;
             author) __wiki__.author "$@" ;;
             build|--rebuild) __wiki__.build "$@" ;;
+            export) __wiki__.export "$@" ;;
             serve) __wiki__.serve "$@" ;;
             -h|--help|"") __wiki__.__help__ ;;
             *) __log "Unknown command '$cmd' for wiki." -t error -l wiki; __wiki__.__help__; false ;;
@@ -746,12 +908,12 @@ FLAGS:
     wiki.__compl__() {
         local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" base_cmd="${COMP_WORDS[1]:-}"
         
-        if [[ "$prev" == "-t" || "$prev" == "--template" || "$prev" == "--templates" ]]; then
+        if [[ "$base_cmd" != "export" && ( "$prev" == "-t" || "$prev" == "--template" || "$prev" == "--templates" ) ]]; then
             declare -p WIKI_TEMPLATES >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKI_TEMPLATES[*]}" -- "$cur") )
             return 0
         fi
         if [[ "${COMP_CWORD}" == 1 ]]; then
-            COMPREPLY=( $(compgen -W "ls new set rm pages template topic ref block author build serve --rebuild --help -h" -- "$cur") )
+            COMPREPLY=( $(compgen -W "ls new set rm pages template topic ref block author build export serve --rebuild --help -h" -- "$cur") )
             return 0
         fi
         
@@ -841,6 +1003,15 @@ FLAGS:
                     if [[ "$cur" == -* ]]; then
                         COMPREPLY=( $(compgen -W "--wiki --name --url" -- "$cur") )
                     fi
+                fi
+                ;;
+            export)
+                if [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "--to --format --out --output --wiki" -- "$cur") )
+                elif [[ "$prev" == "-t" || "$prev" == "--to" || "$prev" == "--format" || "$prev" == "--type" ]]; then
+                    COMPREPLY=( $(compgen -W "markdown latex" -- "$cur") )
+                elif [[ "${COMP_CWORD}" == 2 ]]; then
+                    declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]} ." -- "$cur") )
                 fi
                 ;;
             build)

@@ -1607,6 +1607,7 @@ mod tests {
             list_html_map: HashMap::new(),
             page_title_keys: HashMap::new(),
         defs: Vec::new(),
+        refs: Vec::new(),
         block_cache_in: HashMap::new(),
         block_cache_out: HashMap::new(),
         }
@@ -1636,6 +1637,9 @@ mod tests {
                 build_year: String::new(),
                 build_now: String::new(),
                 build_date_iso: String::new(),
+                export_target: String::new(),
+                export_format: String::new(),
+                export_out: String::new(),
             },
             omni: OmniEnv::default(),
             pages: Vec::new(),

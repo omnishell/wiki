@@ -16,6 +16,7 @@ Usage: `wiki <command> [args]`
 * topic / ref   : Manage cross-page references (`wiki ref new/set <ref> -w <wiki> -e <env> -t <topic> -v <value>`).
 * block         : Manage custom div blocks (`wiki block new <name> -c <css_class>`).
 * build         : Compile wiki to HTML (`wiki build <wiki>`). Use `--rebuild` to force full compile.
+* export        : Export pages to Markdown or LaTeX (`wiki export <file/dir> -t markdown|latex [-o <dir|file>]`).
 * serve         : Start a local HTTP server (`wiki serve <wiki> -p <port>`).
 
 PAGE CONFIGURATION (FRONTMATTER)
