@@ -4,7 +4,7 @@ _WIKI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 __wiki__() {
     declare -ga WIKIS WIKI_TEMPLATES 2>/dev/null || true
-    declare -gA WIKI_VARS WIKI_PAGES WIKI_PAGE_VARS WIKI_TEMPLATE_VARS WIKI_TOPICS WIKI_REFS WIKI_BLOCKS WIKI_AUTHORS 2>/dev/null || true
+    declare -gA WIKI_VARS WIKI_PAGES WIKI_PAGE_VARS WIKI_TEMPLATE_VARS WIKI_TOPICS WIKI_REFS WIKI_BLOCKS WIKI_AUTHORS WIKI_TARGETS 2>/dev/null || true
 
     __serialize_assoc_r() {
         local -n arr="$1"
@@ -30,6 +30,7 @@ __wiki__() {
         declare -p WIKI_REFS >/dev/null 2>&1 || declare -g -A WIKI_REFS=()
         declare -p WIKI_BLOCKS >/dev/null 2>&1 || declare -g -A WIKI_BLOCKS=()
         declare -p WIKI_AUTHORS >/dev/null 2>&1 || declare -g -A WIKI_AUTHORS=()
+        declare -p WIKI_TARGETS >/dev/null 2>&1 || declare -g -A WIKI_TARGETS=()
 
         if [[ -f "$rcfile" ]]; then
             local -a rc_lines=()
@@ -37,7 +38,7 @@ __wiki__() {
             local line
             for line in "${rc_lines[@]}"; do
                 case "$line" in
-                    "declare -a WIKIS="*|"declare -A WIKI_VARS="*|"declare -A WIKI_PAGES="*|"declare -A WIKI_PAGE_VARS="*|"declare -a WIKI_TEMPLATES="*|"declare -A WIKI_TEMPLATE_VARS="*|"declare -A WIKI_TOPICS="*|"declare -A WIKI_REFS="*|"declare -A WIKI_BLOCKS="*|"declare -A WIKI_AUTHORS="*)
+                    "declare -a WIKIS="*|"declare -A WIKI_VARS="*|"declare -A WIKI_PAGES="*|"declare -A WIKI_PAGE_VARS="*|"declare -a WIKI_TEMPLATES="*|"declare -A WIKI_TEMPLATE_VARS="*|"declare -A WIKI_TOPICS="*|"declare -A WIKI_REFS="*|"declare -A WIKI_BLOCKS="*|"declare -A WIKI_AUTHORS="*|"declare -A WIKI_TARGETS="*)
                         continue
                         ;;
                 esac
@@ -59,6 +60,7 @@ __wiki__() {
         __serialize_assoc_r WIKI_REFS; out_lines+=("$REPLY")
         __serialize_assoc_r WIKI_BLOCKS; out_lines+=("$REPLY")
         __serialize_assoc_r WIKI_AUTHORS; out_lines+=("$REPLY")
+        __serialize_assoc_r WIKI_TARGETS; out_lines+=("$REPLY")
 
         local old_ifs="$IFS"
         IFS=$'\n'
@@ -95,6 +97,10 @@ COMMANDS:
     author rm                <author>
     build                    <wiki>[.<page>] [--rebuild] [--hard] [--cold] [--minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
     export                   <file/dir|wiki[.<page>]> [-t/--to markdown|latex] [-o/--out <dir|file>] [-w/--wiki <wiki>]
+    target ls                [<wiki>]
+    target new/set           <target> [-w/--wiki <wiki>] [-t/--type <s3|local|rsync|ftp|ftps>] [-b/--bucket <b>] [-p/--prefix <p>] [-e/--endpoint <url>] [-r/--region <r>] [-a/--acl <acl>] [-B/--path <dir|remote>] [-E/--exclude <globs>]
+    target rm                <target> [-w/--wiki <wiki>]
+    deploy                   <wiki> -t/--target <target> [-c/--contents <dir>] [-d/--dist <dir>] [-C/--cache <dir>] [-j/--jobs <N>]
     serve                    <wiki> [-p/--port <port>]
 FLAGS:
   -h, --help    Show this help""" >&2
@@ -435,6 +441,7 @@ FLAGS:
                     esac
                 done
                 declare -p WIKI_AUTHORS >/dev/null 2>&1 || declare -g -A WIKI_AUTHORS=()
+        declare -p WIKI_TARGETS >/dev/null 2>&1 || declare -g -A WIKI_TARGETS=()
                 WIKI_AUTHORS["${w_name}::${author}"]="name:\"${a_name}\",url:\"${a_url}\""
                 __save
                 ;;
@@ -734,6 +741,444 @@ EOF
         return $rc
     }
 
+    __wiki__._target_inline_entries() {
+        # Build the WIKI_VARS entry for a target record. WIKI_VARS is a
+        # comma-separated list, so fields inside a target entry are separated
+        # with ';' instead:
+        #   type:local,path:/x,prefix:y  ->  target:<name>=local;path:/x;prefix:y
+        local name="$1" record="$2" kind="s3" fields="" first="${record%%,*}"
+        if [ "${first%%:*}" = "type" ]; then
+            kind="${first#type:}"
+            case "$record" in
+                *,*) fields="${record#*,}" ;;
+            esac
+        fi
+        [ -n "$kind" ] || kind="s3"
+        if [ -n "$fields" ]; then
+            fields="$(printf '%s' "$fields" | tr ',' ';')"
+            printf 'target:%s=%s;%s' "$name" "$kind" "$fields"
+        else
+            printf 'target:%s=%s' "$name" "$kind"
+        fi
+    }
+
+    __wiki__._target_wiki() {
+        # Resolve the wiki for target/deploy commands: explicit -w/--wiki, the
+        # $WIKI_NAME default, or the only registered wiki.
+        local explicit="${1:-}"
+        if [[ -n "$explicit" ]]; then
+            printf '%s\n' "$explicit"
+            return 0
+        fi
+        if [[ -n "${WIKI_NAME:-}" ]]; then
+            printf '%s\n' "$WIKI_NAME"
+            return 0
+        fi
+        if [[ "${#WIKIS[@]}" -eq 1 ]]; then
+            printf '%s\n' "${WIKIS[0]}"
+            return 0
+        fi
+        printf '%s\n' ""
+    }
+
+    __wiki__._parse_target_flags() {
+        # Sets __T_NAME, __T_WIKI and __T_OPTS (builder arguments, verbatim).
+        # Options that take a value are forwarded as two words so commas and
+        # colons inside the value survive the trip to the builder.
+        __T_NAME=""; __T_WIKI=""; __T_HELP=0; __T_OPTS=()
+        local -a pos=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -w|--wiki) __T_WIKI="${2:-}"; shift 2 ;;
+                --wiki=*) __T_WIKI="${1#*=}"; shift ;;
+                -h|--help) __T_HELP=1; shift ;;
+                -t|--type) __T_OPTS+=("--type" "${2:-}"); shift 2 ;;
+                -b|--bucket|-p|--prefix|-r|--region|-e|--endpoint|-a|--acl|-B|--path|--base|--host|--port|--key|--url|--public-url|--cache-control|-E|--exclude|--secret-env|--access-env)
+                    __T_OPTS+=("$1" "${2:-}"); shift 2 ;;
+                --*=*)
+                    __T_OPTS+=("${1%%=*}" "${1#*=}")
+                    shift ;;
+                -*) __T_OPTS+=("$1"); shift ;;
+                *) pos+=("$1"); shift ;;
+            esac
+        done
+        if [[ -n "${pos[0]:-}" ]]; then
+            if [[ -n "$__T_WIKI" ]]; then
+                __T_NAME="${pos[*]}"
+            elif [[ "${#pos[@]}" -gt 1 ]] && [[ " ${WIKIS[*]} " == *" ${pos[0]} "* ]]; then
+                # "wiki target new <wiki> <target> ..." form.
+                __T_WIKI="${pos[0]}"
+                __T_NAME="${pos[*]:1}"
+            else
+                __T_NAME="${pos[*]}"
+            fi
+        fi
+    }
+
+    __wiki__._apply_target_line() {
+        # Apply a WIKI_TARGETS[...]=... / WIKI_TARGETS_DELETE[...]=1 line emitted
+        # by the builder to the persisted registry.
+        local line="$1" key value
+        case "$line" in
+            'WIKI_TARGETS['*)
+                key="${line#WIKI_TARGETS[}"
+                key="${key%%]*}"
+                key="${key#\"}"; key="${key%\"}"
+                value="${line#*]=}"
+                value="${value#\"}"; value="${value%\"}"
+                if [[ -z "$value" ]]; then
+                    unset 'WIKI_TARGETS[$key]'
+                else
+                    WIKI_TARGETS["$key"]="$value"
+                fi
+                return 0 ;;
+            'WIKI_TARGETS_DELETE['*)
+                key="${line#WIKI_TARGETS_DELETE[}"
+                key="${key%%]*}"
+                key="${key#\"}"; key="${key%\"}"
+                unset 'WIKI_TARGETS[$key]'
+                return 0 ;;
+        esac
+        return 1
+    }
+
+    __wiki__.target() {
+        declare -p WIKIS >/dev/null 2>&1 || declare -g -a WIKIS=()
+        declare -p WIKI_TARGETS >/dev/null 2>&1 || declare -g -A WIKI_TARGETS=()
+
+        local sub="${1:-ls}"; shift 2>/dev/null || true
+        case "$sub" in
+            ls|list)
+                local filter=""
+                while [[ $# -gt 0 ]]; do
+                    case "$1" in
+                        -w|--wiki) filter="${2:-}"; shift 2 ;;
+                        --wiki=*) filter="${1#*=}"; shift ;;
+                        -h|--help) echo "USAGE: wiki target ls [<wiki>]" >&2; return 0 ;;
+                        *) [[ -z "$filter" ]] && filter="$1"; shift ;;
+                    esac
+                done
+                local cfg_tmp
+                cfg_tmp="$(mktemp "${TMPDIR:-/tmp}/wiki-target.XXXXXX")" || return 1
+                __wiki__._write_env_tsv "${filter:-}" > "$cfg_tmp"
+                local builder_bin="$_WIKI_DIR/bin/builder"
+                [[ -f "$builder_bin" && ! -x "$builder_bin" ]] && chmod +x "$builder_bin" 2>/dev/null || true
+                if [[ ! -x "$builder_bin" ]]; then
+                    __wiki__.compile >/dev/null 2>&1 || true
+                fi
+                local -a targs=(target ls --config "$cfg_tmp")
+                [[ -n "$filter" ]] && targs+=(--wiki "$filter")
+                if [[ -x "$builder_bin" ]]; then
+                    "$builder_bin" "${targs[@]}"
+                    local rc=$?
+                    rm -f "$cfg_tmp"
+                    return $rc
+                fi
+                rm -f "$cfg_tmp"
+                # Fallback: print the raw registry.
+                local k
+                for k in "${!WIKI_TARGETS[@]}"; do
+                    [[ -z "$filter" || "$k" == "$filter::"* ]] && echo "$k -> ${WIKI_TARGETS[$k]}"
+                done
+                ;;
+            new|set|add)
+                __T_HELP=0
+                __wiki__._parse_target_flags "$@"
+                if (( __T_HELP )); then
+                    echo "USAGE: wiki target $sub <target> [-w/--wiki <wiki>] [-t/--type <s3|local|rsync|ftp|ftps>] [-b/--bucket <b>] [-p/--prefix <p>] [-e/--endpoint <url>] [-r/--region <r>] [-a/--acl <acl>] [-B/--path <dir|remote>]" >&2
+                    return 0
+                fi
+                if [[ -z "$__T_NAME" ]]; then
+                    __log "Missing target name." -t error -l wiki
+                    return 1
+                fi
+                local w_name
+                w_name="$(__wiki__._target_wiki "$__T_WIKI")"
+                if [[ -z "$w_name" ]]; then
+                    __log "Missing wiki (-w/--wiki)." -t error -l wiki
+                    return 1
+                fi
+                local builder_bin="$_WIKI_DIR/bin/builder"
+                if [[ ! -x "$builder_bin" ]]; then
+                    __wiki__.compile >/dev/null 2>&1 || true
+                fi
+                local cfg_tmp
+                cfg_tmp="$(mktemp "${TMPDIR:-/tmp}/wiki-target.XXXXXX")" || return 1
+                __wiki__._write_env_tsv "$w_name" > "$cfg_tmp"
+                local out
+                out="$("$builder_bin" target "$sub" "$__T_NAME" --wiki "$w_name" --config "$cfg_tmp" "${__T_OPTS[@]}")"
+                local rc=$?
+                rm -f "$cfg_tmp"
+                if (( rc != 0 )); then
+                    return $rc
+                fi
+                __wiki__._apply_target_line "$out" || { __log "Unexpected builder output: $out" -t error -l wiki; return 1; }
+                # Publish targets are also recorded in WIKI_VARS (one
+                # `target:<name>=...` entry each) so the wiki registration is a
+                # single portable line next to path/content/dist.
+                local cfg="${WIKI_VARS[$w_name]:-}" entry
+                entry="$(__wiki__._target_inline_entries "$__T_NAME" "${WIKI_TARGETS[${w_name}::${__T_NAME}]}")"
+                cfg="$(__wiki__._vars_without_target "$cfg" "$__T_NAME")"
+                if [[ -n "$cfg" ]]; then
+                    WIKI_VARS[$w_name]="${cfg},${entry}"
+                else
+                    WIKI_VARS[$w_name]="$entry"
+                fi
+                __save
+                return 0
+                ;;
+            rm|remove|del|delete)
+                __T_HELP=0
+                __wiki__._parse_target_flags "$@"
+                if (( __T_HELP )); then
+                    echo "USAGE: wiki target rm <target> [-w/--wiki <wiki>]" >&2
+                    return 0
+                fi
+                if [[ -z "$__T_NAME" ]]; then
+                    __log "Missing target name." -t error -l wiki
+                    return 1
+                fi
+                local w_name
+                w_name="$(__wiki__._target_wiki "$__T_WIKI")"
+                if [[ -z "$w_name" ]]; then
+                    __log "Missing wiki (-w/--wiki)." -t error -l wiki
+                    return 1
+                fi
+                local key="${w_name}::${__T_NAME}"
+                local inline_present=0
+                local cfg_now="${WIKI_VARS[$w_name]:-}"
+                local -a cfg_list
+                local IFS_SAVE="$IFS"
+                IFS=',' read -r -a cfg_list <<< "$cfg_now"
+                IFS="$IFS_SAVE"
+                local entry
+                for entry in "${cfg_list[@]}"; do
+                    [ "${entry%%=*}" = "target:${__T_NAME}" ] && inline_present=1
+                done
+                if [ -z "${WIKI_TARGETS[$key]:-}" ] && [ "$inline_present" -eq 0 ]; then
+                    __log "Target '${__T_NAME}' is not registered for wiki '${w_name}'." -t error -l wiki
+                    return 1
+                fi
+                unset "WIKI_TARGETS[$key]"
+                WIKI_VARS[$w_name]="$(__wiki__._vars_without_target "${WIKI_VARS[$w_name]:-}" "$__T_NAME")"
+                __save
+                __log "Removed target '${__T_NAME}' from wiki '${w_name}'." -t success -l wiki
+                ;;
+            *)
+                __log "Unknown target command: $sub" -t error -l wiki
+                return 1 ;;
+        esac
+    }
+
+    __wiki__._write_env_tsv() {
+        # Emit the builder environment (targets, authors, refs, custom blocks).
+        # An optional wiki name limits authors and targets to that wiki.
+        local only="${1:-}" k w_name rv
+        for k in "${!WIKI_BLOCKS[@]}"; do printf "BLOCK\t%s\t%s\n" "$k" "${WIKI_BLOCKS[$k]}"; done
+        for k in "${!WIKI_AUTHORS[@]}"; do
+            w_name="${k%%::*}"
+            [ -n "$only" ] && [ "$w_name" != "$only" ] && continue
+            printf "AUTHOR\t%s\t%s\n" "${k}" "${WIKI_AUTHORS[$k]}"
+        done
+        for k in "${!WIKI_TEMPLATE_VARS[@]}"; do printf "TMPL\t%s\t%s\n" "$k" "${WIKI_TEMPLATE_VARS[$k]}"; done
+        for k in "${!WIKI_REFS[@]}"; do
+            rv="${WIKI_REFS[$k]}"
+            if [[ "$rv" == http://* || "$rv" == https://* ]]; then
+                printf "REF\t%s\t%s\n" "$k" "$rv"
+            fi
+        done
+        for k in "${!WIKI_TARGETS[@]}"; do
+            [ -n "$only" ] && [ "${k%%::*}" != "$only" ] && continue
+            printf "TARGET\t%s\t%s\n" "$k" "${WIKI_TARGETS[$k]}"
+        done
+        __wiki__._write_target_entries "$only"
+        if declare -p WIKI_FEATURED >/dev/null 2>&1; then
+            printf "FEATURED\t%s\n" "${WIKI_FEATURED[*]}"
+        fi
+    }
+
+    __wiki__._vars_without_target() {
+        # Print a WIKI_VARS value with the `target:<name>=...` entry removed.
+        local cfg="$1" name="$2" pair out=""
+        local -a parts
+        IFS=',' read -r -a parts <<< "$cfg"
+        for pair in "${parts[@]}"; do
+            [[ -z "$pair" ]] && continue
+            if [[ "${pair%%=*}" == "target:${name}" ]]; then
+                continue
+            fi
+            if [[ -z "$out" ]]; then out="$pair"; else out="${out},${pair}"; fi
+        done
+        printf '%s' "$out"
+    }
+
+    __wiki__._write_target_entries() {
+        # Emit TARGET lines for targets declared in WIKI_VARS as
+        #   target:<name>=<kind>;<field>:<value>;...
+        # (optionally limited to one wiki). Explicit WIKI_TARGETS entries take
+        # precedence over inline ones with the same wiki and name.
+        local only="${1:-}" w_name cfg pair entry tn kind rest fields
+        local sep=',' target_prefix="target"
+        for w_name in "${WIKIS[@]}"; do
+            [ -n "$only" ] && [ "$w_name" != "$only" ] && continue
+            cfg="${WIKI_VARS[$w_name]:-}"
+            local -a parts
+            IFS="$sep" read -r -a parts <<< "$cfg"
+            for pair in "${parts[@]}"; do
+                [ "${pair%%:*}" = "$target_prefix" ] || continue
+                entry="${pair#target:}"
+                tn="${entry%%=*}"
+                [ -n "${WIKI_TARGETS[${w_name}::${tn}]:-}" ] && continue
+                rest="${entry#*=}"
+                kind="${rest%%;*}"
+                [ -n "$kind" ] || kind="s3"
+                case "$rest" in
+                    *\;*) fields="${rest#*;}" ;;
+                    *) fields="" ;;
+                esac
+                fields="$(printf '%s' "$fields" | tr ';' ',')"
+                if [ -n "$fields" ]; then
+                    printf "TARGET\t%s::%s\ttype:%s,%s\n" "$w_name" "$tn" "$kind" "$fields"
+                else
+                    printf "TARGET\t%s::%s\ttype:%s\n" "$w_name" "$tn" "$kind"
+                fi
+            done
+        done
+    }
+
+    __wiki__._wiki_var() {
+        # Print a field from WIKI_VARS: __wiki__._wiki_var <wiki> <key>
+        local w_name="$1" want="$2" cfg pair k v
+        cfg="${WIKI_VARS[$w_name]:-}"
+        local OIFS="$IFS"; IFS=','
+        for pair in $cfg; do
+            k="${pair%%:*}" v="${pair#*:}"
+            if [[ "$k" == "$want" ]]; then
+                IFS="$OIFS"
+                printf '%s\n' "$v"
+                return 0
+            fi
+            if [[ "$want" == "domain" && ( "$k" == "url" || "$k" == "domain" ) ]]; then
+                IFS="$OIFS"
+                printf '%s\n' "$v"
+                return 0
+            fi
+        done
+        IFS="$OIFS"
+        printf '\n'
+    }
+
+    __wiki__.deploy() {
+        declare -p WIKIS >/dev/null 2>&1 || declare -g -a WIKIS=()
+
+        local target="" o_cont="" o_dist="" o_cache="" o_jobs="" w_name=""
+        local -a rest=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -t|--target) target="${2:-}"; shift 2 ;;
+                --target=*) target="${1#*=}"; shift ;;
+                -w|--wiki) w_name="${2:-}"; shift 2 ;;
+                --wiki=*) w_name="${1#*=}"; shift ;;
+                -c|--contents) o_cont="${2:-}"; shift 2 ;;
+                -d|--dist) o_dist="${2:-}"; shift 2 ;;
+                -C|--cache) o_cache="${2:-}"; shift 2 ;;
+                -j|--jobs) o_jobs="${2:-}"; shift 2 ;;
+                -h|--help)
+                    cat >&2 <<'EOF'
+USAGE:
+    wiki deploy <wiki> -t/--target <target> [-d/--dist <dir>] [-c/--contents <dir>] [-C/--cache <dir>] [-j/--jobs <N>]
+
+Builds the wiki (if needed) and syncs the output to a registered target.
+Register targets with: wiki target new <target> -w <wiki> ...
+EOF
+                    return 0 ;;
+                -*) shift ;;
+                *) rest+=("$1"); shift ;;
+            esac
+        done
+        if [[ -z "$w_name" && "${#rest[@]}" -gt 0 ]]; then
+            w_name="${rest[0]}"
+        fi
+        if [[ -z "$w_name" && "${#WIKIS[@]}" -eq 1 ]]; then
+            w_name="${WIKIS[0]}"
+        fi
+        if [[ -z "$w_name" ]]; then
+            __log "Missing wiki name." -t error -l wiki
+            return 1
+        fi
+        local w_config="${WIKI_VARS[$w_name]:-}"
+        if [[ -z "$w_config" ]]; then
+            __log "Wiki '$w_name' is not configured." -t error -l wiki
+            return 1
+        fi
+        if [[ -z "$target" ]]; then
+            __log "Missing target (-t/--target <target>)." -t error -l wiki
+            return 1
+        fi
+
+        local SOURCEDIR BUILDDIR TEMPLATEDIR STATICDIR ASSETSDIR W_PATH domain
+        SOURCEDIR="$(__wiki__._wiki_var "$w_name" content)"
+        BUILDDIR="$(__wiki__._wiki_var "$w_name" dist)"
+        TEMPLATEDIR="$(__wiki__._wiki_var "$w_name" template)"
+        STATICDIR="$(__wiki__._wiki_var "$w_name" static)"
+        ASSETSDIR="$(__wiki__._wiki_var "$w_name" assets)"
+        W_PATH="$(__wiki__._wiki_var "$w_name" path)"
+        domain="$(__wiki__._wiki_var "$w_name" domain)"
+        [[ -n "$o_cont" ]] && SOURCEDIR="$o_cont"
+        [[ -n "$o_dist" ]] && BUILDDIR="$o_dist"
+
+        local cache_dir="${o_cache:-$BUILDDIR/.cache}"
+        local max_jobs="${o_jobs:-}"
+        [[ -z "$max_jobs" ]] && max_jobs="$(nproc 2>/dev/null || echo 4)"
+        (( max_jobs < 1 )) && max_jobs=4
+
+        local builder_bin="$_WIKI_DIR/bin/builder"
+        [[ -f "$builder_bin" && ! -x "$builder_bin" ]] && chmod +x "$builder_bin" 2>/dev/null || true
+        if [[ ! -x "$builder_bin" ]]; then
+            __wiki__.compile || return 1
+        fi
+
+        mkdir -p "$cache_dir" || return 1
+        local cfg_tmp="$cache_dir/omni_env.tsv"
+        __wiki__._write_env_tsv "$w_name" > "$cfg_tmp"
+
+        local -a build_args=(
+            --wiki "$w_name"
+            --wiki-dir "$_WIKI_DIR"
+            --source "$SOURCEDIR"
+            --dist "$BUILDDIR"
+            --templates "$TEMPLATEDIR"
+            --static "$STATICDIR"
+            --assets "$ASSETSDIR"
+            --cache "$cache_dir"
+            --config "$cfg_tmp"
+            --jobs "$max_jobs"
+        )
+        [[ -n "$domain" ]] && build_args+=(--domain "$domain")
+
+        # 1. Build the site so the deployed output is always current.
+        "$builder_bin" "${build_args[@]}" || {
+            __log "Build failed; aborting deploy." -t error -l wiki
+            return 1
+        }
+
+        # 2. Deploy the output directory.
+        local -a deploy_args=(
+            --wiki "$w_name"
+            --target "$target"
+            --dist "$BUILDDIR"
+            --config "$cfg_tmp"
+        )
+        WIKI_CACHE_DIR="$cache_dir" "$builder_bin" deploy "${deploy_args[@]}"
+        local rc=$?
+        if (( rc != 0 )); then
+            __log "Deploy to target '$target' failed." -t error -l wiki
+            return $rc
+        fi
+        __log "Deployed '$w_name' to target '$target'." -t success -l wiki
+        return 0
+    }
+
     __wiki__.compile() {
         mkdir -p "$_WIKI_DIR/bin"
         if [[ -f "$_WIKI_DIR/src/main.rs" ]]; then
@@ -839,6 +1284,10 @@ EOF
                         printf "REF\t%s\t%s\n" "$k" "$rv"
                     fi
                 done
+                for k in "${!WIKI_TARGETS[@]}"; do
+                    [[ "$k" == "${w_name}::"* ]] && printf "TARGET\t%s\t%s\n" "${k#${w_name}::}" "${WIKI_TARGETS[$k]}"
+                done
+                __wiki__._write_target_entries "$w_name"
                 if declare -p WIKI_FEATURED >/dev/null 2>&1; then
                     printf "FEATURED\t%s\n" "${WIKI_FEATURED[*]}"
                 fi
@@ -894,6 +1343,8 @@ EOF
             author) __wiki__.author "$@" ;;
             build|--rebuild) __wiki__.build "$@" ;;
             export) __wiki__.export "$@" ;;
+            target) __wiki__.target "$@" ;;
+            deploy) __wiki__.deploy "$@" ;;
             serve) __wiki__.serve "$@" ;;
             -h|--help|"") __wiki__.__help__ ;;
             *) __log "Unknown command '$cmd' for wiki." -t error -l wiki; __wiki__.__help__; false ;;
@@ -908,12 +1359,13 @@ EOF
     wiki.__compl__() {
         local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" base_cmd="${COMP_WORDS[1]:-}"
         
-        if [[ "$base_cmd" != "export" && ( "$prev" == "-t" || "$prev" == "--template" || "$prev" == "--templates" ) ]]; then
+        if [[ "$base_cmd" != "export" && "$base_cmd" != "target" && "$base_cmd" != "deploy" \
+            && ( "$prev" == "-t" || "$prev" == "--template" || "$prev" == "--templates" ) ]]; then
             declare -p WIKI_TEMPLATES >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKI_TEMPLATES[*]}" -- "$cur") )
             return 0
         fi
         if [[ "${COMP_CWORD}" == 1 ]]; then
-            COMPREPLY=( $(compgen -W "ls new set rm pages template topic ref block author build export serve --rebuild --help -h" -- "$cur") )
+            COMPREPLY=( $(compgen -W "ls new set rm pages template topic ref block author target build export deploy serve --rebuild --help -h" -- "$cur") )
             return 0
         fi
         
@@ -1012,6 +1464,37 @@ EOF
                     COMPREPLY=( $(compgen -W "markdown latex" -- "$cur") )
                 elif [[ "${COMP_CWORD}" == 2 ]]; then
                     declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]} ." -- "$cur") )
+                fi
+                ;;
+            target)
+                local subcmd="${COMP_WORDS[2]:-}"
+                if (( COMP_CWORD == 2 )); then
+                    COMPREPLY=( $(compgen -W "ls new set rm" -- "$cur") )
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-w --wiki -t --type -b --bucket -p --prefix -e --endpoint -r --region -a --acl -B --path -E --exclude" -- "$cur") )
+                elif [[ "$prev" == "-t" || "$prev" == "--type" ]]; then
+                    COMPREPLY=( $(compgen -W "s3 local rsync ftp ftps" -- "$cur") )
+                elif [[ "$prev" == "-w" || "$prev" == "--wiki" ]]; then
+                    declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]}" -- "$cur") )
+                elif [[ "$subcmd" == "rm" || "$subcmd" == "remove" ]]; then
+                    declare -p WIKI_TARGETS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${!WIKI_TARGETS[@]}" -- "$cur") )
+                fi
+                ;;
+            deploy)
+                local w_name="${COMP_WORDS[2]:-}"
+                if [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-t --target -d --dist -c --contents -C --cache -j --jobs -w --wiki" -- "$cur") )
+                elif [[ "$prev" == "-t" || "$prev" == "--target" || "$prev" == "--wiki" || "$prev" == "-w" ]]; then
+                    local targets=""
+                    if declare -p WIKI_TARGETS >/dev/null 2>&1; then
+                        local k
+                        for k in "${!WIKI_TARGETS[@]}"; do
+                            [[ "$k" == "${w_name}::"* ]] && targets+=" ${k#*::}"
+                        done
+                    fi
+                    COMPREPLY=( $(compgen -W "${targets:-prod} ${WIKIS[*]}" -- "$cur") )
+                elif (( COMP_CWORD == 2 )); then
+                    declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]}" -- "$cur") )
                 fi
                 ;;
             build)

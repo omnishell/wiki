@@ -1,6 +1,7 @@
 mod blocks;
 mod bundle;
 mod deps;
+mod deploy;
 mod diagram;
 mod export;
 mod minify;
@@ -25,6 +26,21 @@ use template::{build_default_menu_html, build_featured_html, render_template};
 
 fn main() {
     let cfg = parse_cli();
+
+    // Subcommands that do not build the site (`target`/`deploy`) are handled
+    // before any build directory or cache is touched.
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if let Some(cmd) = raw_args.first() {
+        if cmd == "target" || cmd == "deploy" {
+            let omni = match find_arg_val("--config") {
+                Some(cfg_file) => load_omni_env(Path::new(&cfg_file)),
+                None => Default::default(),
+            };
+            deploy::run(cmd, &raw_args[1..], &omni);
+            std::process::exit(0);
+        }
+    }
+
     if !cfg.export_target.is_empty() {
         let config_path = find_arg_val("--config");
         let omni = if let Some(cfg_file) = config_path.as_deref() {

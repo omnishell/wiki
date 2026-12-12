@@ -7,6 +7,7 @@
 ## Key Features
 
 - **Incremental & Parallel Builds (`wiki build`)**: Tracks page source fingerprints (mtime, size, and content hash), a content dependency graph (menus, listings, block listings, references), template tree fingerprints, and static/asset fingerprints in the cache directory (`.cache/` inside the output directory by default). Only changed pages and their dependents are re-rendered, across configurable parallel worker jobs (`-j|--jobs`). A single page can be compiled on the fly with `wiki build <wiki>.<page>`.
+- **Publishing Targets & Deploy (`wiki target` & `wiki deploy`)**: Registers named upload destinations per wiki (S3/object storage, local directories, rsync/SSH, FTP/FTPS) and deploys the built site incrementally, deleting files removed from the output tree.
 - **Markdown & LaTeX Export (`wiki export`)**: Converts single `.wiki`/`.md` pages or whole content directories to plain Markdown or standalone LaTeX documents (`-t|--to markdown|latex`), preserving frontmatter, headings, lists, math, semantic blocks, and cross-references, without needing a site build.
 - **HTML Minification**: Generated HTML is minified by default while preserving whitespace-sensitive content such as `pre`, `code`, `script`, `style`, `textarea`, `svg`, and `math`. Use `--no-minify` to keep the generated HTML readable for debugging.
 - **Rich Academic & Technical Markup**:
@@ -188,6 +189,66 @@ wiki export /abs/path/to/content/notes -t latex -o out -w mywiki
 | `-w, --wiki <wiki_name>` | Registered wiki used for authors, external refs, custom blocks, and the content directory. |
 
 The exporter reads the page source directly, so it works without a prior build. Frontmatter is preserved in Markdown output and becomes `\title`/`\author` in LaTeX; `{{ block.globals }}` metadata is merged with it. Headings, emphasis, underline, inline code, lists, links, math (`$...$`, `$$...$$`), and the `def`, `table`, `code`, `quote`, `tex`, `plain`/`pre`, `image`, `hide`, `diagram`, `ref` blocks are converted. Cross-references (`{{page:...}}`, `{{def:...}}`, `{{<topic>:<ref>}}`, `{{#anchor}}`, `{{=anchor}}`, `{{ author ... }}`) become links or labels in the target format, `{{ toc }}` becomes a Markdown list or `\tableofcontents`, and `.md`/`.html` link targets are rewritten to the exported extension. Layout containers (`row`, `grid`, `carousel`, `card`, `text`, `buttons`) are flattened to their textual content, `globals`/`comment` blocks are dropped, and the default `export/` directory receives the converted tree.
+
+### Publishing Targets & Deployment (`wiki target` & `wiki deploy`)
+
+A **publishing target** describes where a built site is uploaded. Targets are
+registered per wiki and stored with the wiki configuration (inside the wiki
+`WIKI_VARS` entry as `target:<name>=...`, so they travel with the project).
+
+```bash
+# Register a target (new fails if it already exists; set updates it)
+wiki target new prod -w mywiki -t s3 -b my-bucket -p site \
+  -e https://s3.br-se1.amazonaws.com -r br-se1 -a public-read
+
+# A local directory target, useful for testing
+wiki target new local -w mywiki -t local -B /srv/www/mysite
+
+# An rsync/SSH target
+wiki target new server -w mywiki -t rsync -B user@host:/srv/www/mysite --port 22 --key ~/.ssh/id_ed25519
+
+# List / remove
+wiki target ls [<wiki>]
+wiki target rm local -w mywiki
+```
+
+| Option | Description |
+| :--- | :--- |
+| `-w, --wiki <wiki>` | Wiki the target belongs to (inferred when only one wiki is registered). |
+| `-t, --type <kind>` | `s3` (default), `local`, `rsync`, `ftp`, or `ftps`. |
+| `-b, --bucket <bucket>` | S3 bucket (required for `s3`). |
+| `-p, --prefix <prefix>` | Key/path prefix under the bucket or remote path. |
+| `-e, --endpoint <url>` | S3-compatible endpoint (defaults to `https://s3.<region>.amazonaws.com`). |
+| `-r, --region <region>` | S3 region used for SigV4 signing. |
+| `-a, --acl <acl>` | S3 canned ACL (for example `public-read`). |
+| `-B, --path <path>` | Local directory or rsync destination (`local`/`rsync`). |
+| `--host <host>` | FTP/FTPS host. |
+| `--port <port>` | SSH/FTP port. |
+| `--key <file>` | SSH identity file for rsync. |
+| `--url <url>` | Public URL shown in deploy summaries. |
+| `--cache-control <value>` | `Cache-Control` header sent for S3 uploads. |
+| `-E, --exclude <globs>` | Comma-separated paths/globs to skip (e.g. `*.map,_static/js`). |
+
+Deploy a built site (the command builds first and then syncs the output):
+
+```bash
+wiki deploy mywiki -t prod
+wiki deploy mywiki --target local -d dist
+```
+
+`wiki deploy` uploads only new or changed files (a content manifest in the
+cache directory tracks checksums) and deletes files that no longer exist in the
+output tree. Credentials are read from the environment:
+
+- **S3**: `WIKI_S3_ACCESS_ID` / `WIKI_S3_ACCESS_SECRET`, falling back to
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, then `MGC_OS_ACCESS_ID` /
+  `MGC_OS_ACCESS_SECRET`.
+- **FTP/FTPS**: `WIKI_FTP_USER` / `WIKI_FTP_PASSWORD` (or `FTP_USER` /
+  `FTP_PASSWORD`, or the target's `user`/`password` fields).
+
+Supported target kinds are `local` (`-B/--path`), `rsync` (`-B/--path`, uses
+`rsync -rlt --checksum --delete`), `s3` (`curl` with AWS SigV4), and
+`ftp`/`ftps` (`curl`).
 
 ---
 

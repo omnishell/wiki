@@ -40,6 +40,10 @@ pub struct OmniEnv {
     pub templates: HashMap<String, String>,
     pub featured: Vec<String>,
     pub external_refs: HashMap<String, String>,
+    /// Publishing targets registered via `wiki target`: `<wiki>::<name>` -> record.
+    pub targets: HashMap<String, String>,
+    /// Targets declared inline in the wiki registration (`target:<name>=<record>`).
+    pub inline_targets: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1068,6 +1072,20 @@ pub fn load_omni_env(path: &Path) -> OmniEnv {
             "REF" => {
                 if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
                     env.external_refs.insert(k.to_string(), v.to_string());
+                }
+            }
+            "TARGET" => {
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    if !v.is_empty() {
+                        env.targets.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+            "TARGET_INLINE" => {
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    if !v.is_empty() {
+                        env.inline_targets.insert(k.to_string(), v.to_string());
+                    }
                 }
             }
             _ => {}
