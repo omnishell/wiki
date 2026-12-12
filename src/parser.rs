@@ -1,9 +1,9 @@
 use crate::blocks::{dispatch_block, dispatch_nested_block, render_block_table};
 use crate::model::{
-    get_or_render_latex, glob_match, html_escape, parse_kv_args, resolve_wiki_ref, slugify,
-    split_num_prefix, strip_quotes, RenderState, WikiContext,
+    fnv1a_hash, get_or_render_latex, glob_match, html_escape, json_escape, parse_kv_args,
+    resolve_wiki_ref, slugify, split_num_prefix, strip_quotes, RenderState, WikiContext,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1505,11 +1505,17 @@ pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String
         let mut file_weights: HashMap<String, String> = HashMap::new();
         let mut dir_implicit_weights: HashMap<String, String> = HashMap::new();
 
-        for p_slug in &ctx.pages {
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        let max_depth = if l_depth == 0 { usize::MAX } else { l_depth };
+        collect_source_files(&target_dir, 0, max_depth, &mut candidate_paths);
+        for source_path in &candidate_paths {
+            let Some(p_slug) = ctx.path_slugs.get(source_path) else {
+                continue;
+            };
             let Some(pm) = ctx.page_meta.get(p_slug) else {
                 continue;
             };
-            let Ok(rel_p) = pm.file_path.strip_prefix(&target_dir) else {
+            let Ok(rel_p) = source_path.strip_prefix(&target_dir) else {
                 continue;
             };
             let rel_str = rel_p.to_string_lossy();
@@ -1652,6 +1658,17 @@ pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String
             }
             raw_sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
+            if raw_sorted.len() > LIST_PAGE_SIZE {
+                return listing_pages_chunked(
+                    ctx,
+                    &target_dir,
+                    args,
+                    &raw_sorted,
+                    &file_disp_names,
+                    &clean_l_root_url,
+                );
+            }
+
             let mut current_path: Vec<String> = Vec::new();
             for (_, rel_slug) in raw_sorted {
                 let parts: Vec<&str> = rel_slug.split('/').collect();
@@ -1732,6 +1749,99 @@ pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String
     list_html
 }
 
+const LIST_PAGE_CHUNK_SIZE: usize = 500;
+
+fn page_listing_url(clean_root_url: &str, rel_slug: &str) -> String {
+    let mut p_url = if !clean_root_url.is_empty() {
+        format!("{}/{}.html", clean_root_url, rel_slug)
+    } else {
+        format!("{}.html", rel_slug)
+    };
+    if !p_url.starts_with('/') {
+        p_url = format!("/{}", p_url);
+    }
+    while p_url.contains("//") {
+        p_url = p_url.replace("//", "/");
+    }
+    p_url
+}
+
+fn listing_pages_chunked(
+    ctx: &WikiContext,
+    target_dir: &Path,
+    args: &str,
+    raw_sorted: &[(String, String)],
+    file_disp_names: &HashMap<String, String>,
+    clean_root_url: &str,
+) -> String {
+    let id = fnv1a_hash(
+        format!("pages-v1\x1f{}\x1f{}", target_dir.to_string_lossy(), args).as_bytes(),
+    );
+    let id_hex = format!("{:016x}", id);
+    let cache_root = ctx.cfg.cache_dir.join("lists").join(&id_hex);
+    let cache_chunks = cache_root.join("chunks");
+    let _ = fs::create_dir_all(&cache_chunks);
+
+    let mut items: Vec<String> = Vec::with_capacity(raw_sorted.len());
+    for (_, rel_slug) in raw_sorted {
+        let disp = file_disp_names
+            .get(rel_slug)
+            .map(|s| s.as_str())
+            .unwrap_or(rel_slug);
+        let url = page_listing_url(clean_root_url, rel_slug);
+        let dir = rel_slug.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let mut item = String::with_capacity(rel_slug.len() + disp.len() + 96);
+        item.push_str("<li class=\"list-pages-li\">");
+        if !dir.is_empty() {
+            item.push_str(&format!(
+                "<span class=\"list-pages-path\">{}/ </span>",
+                html_escape(dir)
+            ));
+        }
+        item.push_str(&format!("<a href=\"{}\">{}</a></li>", url, disp));
+        items.push(item);
+    }
+
+    let mut entries: Vec<(u64, usize)> = Vec::new();
+    for chunk in items.chunks(LIST_PAGE_CHUNK_SIZE) {
+        let mut lines = String::with_capacity(chunk.len() * 96);
+        let mut json = String::with_capacity(chunk.len() * 96);
+        json.push_str("{\"items\":[");
+        for (i, item) in chunk.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push('"');
+            json.push_str(&json_escape(item));
+            json.push('"');
+            lines.push_str(item);
+            lines.push('\n');
+        }
+        json.push_str("]}\n");
+        let key = fnv1a_hash(format!("pages-chunk-v1\x1f{}", lines).as_bytes());
+        let key_hex = format!("{:016x}", key);
+        let json_path = cache_chunks.join(format!("{}.json", key_hex));
+        let items_path = cache_chunks.join(format!("{}.items", key_hex));
+        let count_path = cache_chunks.join(format!("{}.count", key_hex));
+        if !json_path.is_file() || !items_path.is_file() {
+            let _ = write_text_atomic(&items_path, &lines);
+            let _ = write_text_atomic(&json_path, &json);
+            let _ = write_text_atomic(&count_path, &format!("{}\n", chunk.len()));
+        }
+        entries.push((key, chunk.len()));
+    }
+
+    finalize_chunked_listing(
+        ctx,
+        &id_hex,
+        "page",
+        "list-pages",
+        "list-pages-ul",
+        &entries,
+        &cache_chunks,
+    )
+}
+
 pub fn counting_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> usize {
     let mut l_root = current_dir.to_string();
     let mut l_pattern = "*".to_string();
@@ -1768,11 +1878,17 @@ pub fn counting_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> usize
     }
 
     let mut count = 0usize;
-    for p_slug in &ctx.pages {
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    let max_depth = if l_depth == 0 { usize::MAX } else { l_depth };
+    collect_source_files(&target_dir, 0, max_depth, &mut candidate_paths);
+    for source_path in &candidate_paths {
+        let Some(p_slug) = ctx.path_slugs.get(source_path) else {
+            continue;
+        };
         let Some(pm) = ctx.page_meta.get(p_slug) else {
             continue;
         };
-        let Ok(rel_p) = pm.file_path.strip_prefix(&target_dir) else {
+        let Ok(rel_p) = source_path.strip_prefix(&target_dir) else {
             continue;
         };
         let rel_str = rel_p.to_string_lossy();
@@ -1812,6 +1928,24 @@ pub fn counting_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> usize
     count
 }
 
+fn collect_source_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth + 1 < max_depth {
+                collect_source_files(&path, depth + 1, max_depth, out);
+            }
+        } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+            if ext == "wiki" || ext == "md" {
+                out.push(path);
+            }
+        }
+    }
+}
+
 fn collect_block_target_files(
     ctx: &WikiContext,
     current_file: &Path,
@@ -1842,16 +1976,7 @@ fn collect_block_target_files(
             ctx.cfg.source_dir.join(l_root.replace('.', "/"))
         };
         if t_dir.is_dir() {
-            for p in &ctx.pages {
-                if let Some(pm) = ctx.page_meta.get(p) {
-                    if let Ok(rel) = pm.file_path.strip_prefix(&t_dir) {
-                        let d_count = rel.to_string_lossy().matches('/').count();
-                        if d_count < l_depth {
-                            target_files.push(pm.file_path.clone());
-                        }
-                    }
-                }
-            }
+            collect_source_files(&t_dir, 0, l_depth, &mut target_files);
         }
     } else {
         target_files.push(current_file.to_path_buf());
@@ -1931,49 +2056,386 @@ pub fn listing_blocks(ctx: &WikiContext, current_file: &Path, b_type: &str, args
         }
     }
 
-    let flat_list = l_root.is_empty();
-    let mut list_html = format!("<list class=\"list-block-{}\">\n", singular);
-    if flat_list {
-        list_html.push_str(&format!("<ul class=\"list-block-{}-ul\">\n", singular));
-    } else {
-        list_html.push_str(&format!("<ol class=\"list-block-{}-files\">\n", singular));
+    let grouped = !l_root.is_empty();
+    let files = collect_block_target_files(ctx, current_file, &l_root, l_depth, &l_page, &l_exclude);
+    let use_current = l_root.is_empty() && l_page.is_empty();
+    listing_blocks_cached(
+        ctx,
+        current_file,
+        b_type,
+        singular,
+        args,
+        &files,
+        l_context,
+        use_current,
+        grouped,
+    )
+}
+
+const LIST_PAGE_SIZE: usize = 200;
+
+pub const LISTS_JS: &str = include_str!("lists.js");
+
+pub fn lists_asset_name() -> String {
+    format!("wiki-lists-{:016x}.js", fnv1a_hash(LISTS_JS.as_bytes()))
+}
+
+pub fn sync_builtin_assets(build_dir: &Path) {
+    let dir = build_dir.join("_static").join("js");
+    let path = dir.join(lists_asset_name());
+    if path.is_file() {
+        return;
+    }
+    let _ = write_text_atomic(&path, LISTS_JS);
+}
+
+fn listing_blocks_cached(
+    ctx: &WikiContext,
+    current_file: &Path,
+    b_type: &str,
+    singular: &str,
+    args: &str,
+    files: &[(PathBuf, String, String)],
+    l_context: bool,
+    use_current: bool,
+    grouped: bool,
+) -> String {
+    let id = listing_blocks_id(ctx, current_file, b_type, args, use_current);
+    let id_hex = format!("{:016x}", id);
+    let cache_root = ctx.cfg.cache_dir.join("lists").join(&id_hex);
+    let cache_chunks = cache_root.join("chunks");
+    let build_root = ctx.cfg.build_dir.join("lists").join(&id_hex);
+    let _ = fs::create_dir_all(&cache_chunks);
+
+    let mut chunk_entries: Vec<(u64, usize, String)> = Vec::new();
+    let mut total = 0usize;
+
+    for (tf, t_url, disp) in files {
+        let file_hash = list_file_hash(ctx, tf);
+        let key = list_chunk_key(file_hash, t_url, b_type, l_context);
+        let key_hex = format!("{:016x}", key);
+        let cache_json = cache_chunks.join(format!("{}.json", key_hex));
+        let cache_items = cache_chunks.join(format!("{}.items", key_hex));
+        let cache_count = cache_chunks.join(format!("{}.count", key_hex));
+
+        let mut count = read_list_count(&cache_count);
+        if count.is_none() || !cache_json.is_file() || !cache_items.is_file() {
+            let Ok(text) = fs::read_to_string(tf) else {
+                continue;
+            };
+            let items = scan_blocks_in_file(&text, b_type, singular, t_url, l_context);
+            if items.is_empty() {
+                let _ = write_text_atomic(&cache_count, "0\n");
+                let _ = write_text_atomic(&cache_items, "");
+                let _ = write_text_atomic(&cache_json, "{\"items\":[]}\n");
+                count = Some(0);
+            } else {
+                let mut json = String::with_capacity(items.len() * 64);
+                json.push_str("{\"items\":[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        json.push(',');
+                    }
+                    json.push('"');
+                    json.push_str(&json_escape(item));
+                    json.push('"');
+                }
+                json.push_str("]}\n");
+                let mut lines = String::with_capacity(items.len() * 64);
+                for item in &items {
+                    lines.push_str(item);
+                    lines.push('\n');
+                }
+                let _ = write_text_atomic(&cache_items, &lines);
+                let _ = write_text_atomic(&cache_json, &json);
+                let _ = write_text_atomic(&cache_count, &format!("{}\n", items.len()));
+                count = Some(items.len());
+            }
+        }
+
+        let count = count.unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        chunk_entries.push((key, count, disp.clone()));
     }
 
-    let files = collect_block_target_files(ctx, current_file, &l_root, l_depth, &l_page, &l_exclude);
-    for (tf, t_url, disp_path) in files {
-        let Ok(text) = fs::read_to_string(&tf) else {
+    if total == 0 {
+        let _ = fs::remove_file(cache_root.join("manifest.json"));
+        let _ = fs::remove_dir_all(&build_root);
+        return if grouped {
+            format!(
+                "<list class=\"list-block-{}\">\n<ol class=\"list-block-{}-files\">\n</ol>\n</list>",
+                singular, singular
+            )
+        } else {
+            format!(
+                "<list class=\"list-block-{}\">\n<ul class=\"list-block-{}-ul\">\n</ul>\n</list>",
+                singular, singular
+            )
+        };
+    }
+
+    if total <= LIST_PAGE_SIZE {
+        let _ = fs::remove_file(cache_root.join("manifest.json"));
+        let _ = fs::remove_dir_all(&build_root);
+        let mut inline = if grouped {
+            format!(
+                "<list class=\"list-block-{}\">\n<ol class=\"list-block-{}-files\">\n",
+                singular, singular
+            )
+        } else {
+            format!(
+                "<list class=\"list-block-{}\">\n<ul class=\"list-block-{}-ul\">\n",
+                singular, singular
+            )
+        };
+        for (key, _, disp_path) in &chunk_entries {
+            let path = cache_chunks.join(format!("{:016x}.items", key));
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            if grouped {
+                inline.push_str(&format!(
+                    "    <li class=\"list-block-{}-file\">{}\n        <ul class=\"list-block-{}-ul\">\n",
+                    singular, disp_path, singular
+                ));
+            }
+            for line in text.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                inline.push_str("            ");
+                inline.push_str(line);
+                inline.push('\n');
+            }
+            if grouped {
+                inline.push_str("        </ul>\n    </li>\n");
+            }
+        }
+        if grouped {
+            inline.push_str("</ol>\n</list>");
+        } else {
+            inline.push_str("</ul>\n</list>");
+        }
+        return inline;
+    }
+
+    let entries: Vec<(u64, usize)> = chunk_entries
+        .iter()
+        .map(|(key, count, _)| (*key, *count))
+        .collect();
+    let list_class = format!("list-block-{}", singular);
+    let ul_class = format!("list-block-{}-ul", singular);
+    finalize_chunked_listing(
+        ctx,
+        &id_hex,
+        singular,
+        &list_class,
+        &ul_class,
+        &entries,
+        &cache_chunks,
+    )
+}
+
+fn finalize_chunked_listing(
+    ctx: &WikiContext,
+    id_hex: &str,
+    singular: &str,
+    list_class: &str,
+    ul_class: &str,
+    chunk_entries: &[(u64, usize)],
+    cache_chunks: &Path,
+) -> String {
+    let Some(cache_root) = cache_chunks.parent() else {
+        return String::new();
+    };
+    let build_root = ctx.cfg.build_dir.join("lists").join(id_hex);
+    let build_chunks = build_root.join("chunks");
+    let _ = fs::create_dir_all(&build_chunks);
+    let mut total = 0usize;
+    for (key, count) in chunk_entries {
+        total += *count;
+        let key_hex = format!("{:016x}", key);
+        let cache_json = cache_chunks.join(format!("{}.json", key_hex));
+        let build_json = build_chunks.join(format!("{}.json", key_hex));
+        if !build_json.is_file() {
+            let linked = fs::hard_link(&cache_json, &build_json).is_ok();
+            if !linked {
+                let _ = fs::copy(&cache_json, &build_json);
+            }
+        }
+    }
+
+    let mut manifest = String::with_capacity(256 + chunk_entries.len() * 96);
+    manifest.push_str("{\n  \"version\": 2,\n  \"singular\": \"");
+    manifest.push_str(&json_escape(singular));
+    manifest.push_str("\",\n  \"pageSize\": ");
+    manifest.push_str(&LIST_PAGE_SIZE.to_string());
+    manifest.push_str(",\n  \"count\": ");
+    manifest.push_str(&total.to_string());
+    manifest.push_str(",\n  \"chunks\": [");
+    for (i, (key, count)) in chunk_entries.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(&format!(
+            "\n    {{\"url\": \"/lists/{}/chunks/{:016x}.json\", \"count\": {}}}",
+            id_hex, key, count
+        ));
+    }
+    manifest.push_str("\n  ]\n}\n");
+    let _ = write_text_atomic(&cache_root.join("manifest.json"), &manifest);
+    let _ = write_text_atomic(&build_root.join("manifest.json"), &manifest);
+    let keep: HashSet<u64> = chunk_entries.iter().map(|(key, _)| *key).collect();
+    prune_list_chunks(cache_chunks, &keep);
+    prune_list_chunks(&build_chunks, &keep);
+    remove_non_json_files(&build_chunks);
+
+    let mut initial = String::new();
+    let mut remaining = LIST_PAGE_SIZE;
+    for (key, _) in chunk_entries {
+        if remaining == 0 {
+            break;
+        }
+        let path = cache_chunks.join(format!("{:016x}.items", key));
+        let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
-        let items = scan_blocks_in_file(&text, b_type, singular, &t_url, l_context);
-        if items.is_empty() {
-            continue;
-        }
-        if flat_list {
-            for li in items {
-                list_html.push_str("            ");
-                list_html.push_str(&li);
-                list_html.push('\n');
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
             }
-        } else {
-            list_html.push_str(&format!(
-                "    <li class=\"list-block-{}-file\">{}\n        <ul class=\"list-block-{}-ul\">\n",
-                singular, disp_path, singular
-            ));
-            for li in items {
-                list_html.push_str("            ");
-                list_html.push_str(&li);
-                list_html.push('\n');
+            initial.push_str("            ");
+            initial.push_str(line);
+            initial.push('\n');
+            remaining -= 1;
+            if remaining == 0 {
+                break;
             }
-            list_html.push_str("        </ul>\n    </li>\n");
         }
     }
 
-    if flat_list {
-        list_html.push_str("</ul>\n</list>");
-    } else {
-        list_html.push_str("</ol>\n</list>");
+    sync_builtin_assets(&ctx.cfg.build_dir);
+    format!(
+        "<list class=\"{}\" data-list-src=\"/lists/{}/manifest.json\" data-page-size=\"{}\">\n<ul class=\"{}\">\n{}</ul>\n<noscript><p class=\"list-noscript\">{} items total. Enable JavaScript to browse all pages of this listing.</p></noscript>\n</list>\n<script type=\"module\" src=\"/_static/js/{}\"></script>",
+        list_class, id_hex, LIST_PAGE_SIZE, ul_class, initial, total, lists_asset_name()
+    )
+}
+
+fn remove_non_json_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) != Some("json") {
+            let _ = fs::remove_file(path);
+        }
     }
-    list_html
+}
+
+fn prune_list_chunks(dir: &Path, keep: &HashSet<u64>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let stem = name.split('.').next().unwrap_or("");
+        let Ok(key) = u64::from_str_radix(stem, 16) else {
+            continue;
+        };
+        if !keep.contains(&key) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn listing_blocks_id(
+    ctx: &WikiContext,
+    current_file: &Path,
+    b_type: &str,
+    args: &str,
+    use_current: bool,
+) -> u64 {
+    let mut buf = String::with_capacity(128);
+    buf.push_str("list-v1\x1f");
+    buf.push_str(b_type);
+    buf.push('\x1f');
+    buf.push_str(args);
+    buf.push('\x1f');
+    if use_current {
+        let rel = current_file
+            .strip_prefix(&ctx.cfg.source_dir)
+            .unwrap_or(current_file);
+        buf.push_str(&rel.to_string_lossy());
+    }
+    fnv1a_hash(buf.as_bytes())
+}
+
+fn list_file_hash(ctx: &WikiContext, path: &Path) -> u64 {
+    if let Some(h) = ctx.path_hashes.get(path) {
+        return *h;
+    }
+    let (mtime, size) = fs::metadata(path)
+        .ok()
+        .and_then(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            Some((mtime, m.len()))
+        })
+        .unwrap_or((0, 0));
+    fnv1a_hash(format!("{}\x1f{}", mtime, size).as_bytes())
+}
+
+fn list_chunk_key(file_hash: u64, t_url: &str, b_type: &str, l_context: bool) -> u64 {
+    fnv1a_hash(
+        format!(
+            "list-v1\x1f{:016x}\x1f{}\x1f{}\x1f{}",
+            file_hash, t_url, b_type, l_context
+        )
+        .as_bytes(),
+    )
+}
+
+fn read_list_count(path: &Path) -> Option<usize> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let _ = fs::create_dir_all(parent);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("list"),
+        nanos
+    ));
+    if fs::write(&tmp, content).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 fn scan_blocks_in_file(
@@ -2253,6 +2715,9 @@ mod tests {
                 jobs: 1,
                 force_rebuild: false,
                 clean_output: false,
+                fresh_cache: false,
+                hard_cache: false,
+                force_restore: false,
                 minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),
@@ -2264,6 +2729,8 @@ mod tests {
             nested_pages: Vec::new(),
             sorted_pages_leaf_first: Vec::new(),
             page_meta: HashMap::new(),
+            path_hashes: HashMap::new(),
+            path_slugs: HashMap::new(),
             dir_weights: HashMap::new(),
             is_dir_page: HashSet::new(),
             dir_best_page: HashMap::new(),
@@ -2275,6 +2742,7 @@ mod tests {
             wiki_menu_html: String::new(),
             wiki_featured_html: String::new(),
             search_js: String::new(),
+            block_cache_version: 0,
         }
     }
 
@@ -2396,4 +2864,74 @@ mod tests {
 
         assert_eq!(html, "<span class=\"wiki-author-err\">bob</span>");
     }
+    #[test]
+    fn large_page_listing_is_chunked() {
+        let root = std::env::temp_dir().join(format!(
+            "wiki-listpages-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("content");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut ctx = context_with_cached_math();
+        ctx.cfg.source_dir = src.clone();
+        ctx.cfg.build_dir = root.join("dist");
+        ctx.cfg.cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ctx.cfg.build_dir).unwrap();
+        std::fs::create_dir_all(&ctx.cfg.cache_dir).unwrap();
+        for i in 0..600 {
+            let slug = format!("page{:03}", i);
+            let path = src.join(format!("{}.wiki", slug));
+            std::fs::write(&path, "x").unwrap();
+            let pm = crate::model::PageMeta {
+                slug: slug.clone(),
+                file_path: path.clone(),
+                title: format!("Page {}", i),
+                weight: format!("{:07}", i),
+                ..Default::default()
+            };
+            ctx.pages.push(slug.clone());
+            ctx.path_slugs.insert(path.clone(), slug.clone());
+            ctx.path_hashes.insert(path, 0);
+            ctx.page_meta.insert(slug, pm);
+        }
+
+        let html = listing_pages(&ctx, ".", "root=/");
+        assert!(html.contains("data-list-src"));
+        assert!(html.contains("list-pages"));
+        let lists = ctx.cfg.build_dir.join("lists");
+        let manifest = std::fs::read_dir(&lists)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.join("manifest.json").is_file())
+            .expect("manifest")
+            .join("manifest.json");
+        let manifest_dir = manifest.parent().unwrap().to_path_buf();
+        let text = std::fs::read_to_string(manifest).unwrap();
+        assert!(text.contains("\"count\": 600"));
+        assert!(text.contains("\"singular\": \"page\""));
+        let cache_chunks = ctx
+            .cfg
+            .cache_dir
+            .join("lists")
+            .join(manifest_dir.file_name().unwrap())
+            .join("chunks");
+        let chunk_sizes: Vec<usize> = std::fs::read_dir(cache_chunks)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("items"))
+            .map(|entry| {
+                std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .count()
+            })
+            .collect();
+        assert!(chunk_sizes.contains(&500));
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), 600);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

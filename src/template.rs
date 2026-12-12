@@ -1358,9 +1358,9 @@ fn expand_layout_directives(
                 out.push_str(&state.ctx.wiki_featured_html);
             }
         } else if name == "datetime.year" && args.is_empty() {
-            out.push_str("%%WIKI_BUILD_YEAR%%");
+            out.push_str(&state.ctx.cfg.build_year);
         } else if name == "datetime.now" && args.is_empty() {
-            out.push_str("%%WIKI_BUILD_NOW%%");
+            out.push_str(&state.ctx.cfg.build_now);
         } else if name == "page.name" && args.is_empty() {
             out.push_str(&state.pagename);
         } else if name == "page.title" && args.is_empty() {
@@ -1607,6 +1607,8 @@ mod tests {
             list_html_map: HashMap::new(),
             page_title_keys: HashMap::new(),
         defs: Vec::new(),
+        block_cache_in: HashMap::new(),
+        block_cache_out: HashMap::new(),
         }
     }
 
@@ -1627,6 +1629,9 @@ mod tests {
                 jobs: 1,
                 force_rebuild: false,
                 clean_output: false,
+                fresh_cache: false,
+                hard_cache: false,
+                force_restore: false,
                 minify_html: true,
                 build_year: String::new(),
                 build_now: String::new(),
@@ -1638,6 +1643,8 @@ mod tests {
             nested_pages: Vec::new(),
             sorted_pages_leaf_first: Vec::new(),
             page_meta: HashMap::new(),
+            path_hashes: HashMap::new(),
+            path_slugs: HashMap::new(),
             dir_weights: HashMap::new(),
             is_dir_page: HashSet::new(),
             dir_best_page: HashMap::new(),
@@ -1649,6 +1656,7 @@ mod tests {
             wiki_menu_html: String::new(),
             wiki_featured_html: String::new(),
             search_js: String::new(),
+            block_cache_version: 0,
         }
     }
 

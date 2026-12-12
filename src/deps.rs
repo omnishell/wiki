@@ -223,6 +223,128 @@ pub fn listing_signature(
     fnv1a_hash(buf.as_bytes())
 }
 
+pub struct ScopeIndex {
+    source_dir: std::path::PathBuf,
+    dir_hash: HashMap<std::path::PathBuf, u64>,
+}
+
+impl ScopeIndex {
+    pub fn new(page_meta: &HashMap<String, PageMeta>, source_dir: &Path) -> Self {
+        use std::path::PathBuf;
+        let source_dir = source_dir.to_path_buf();
+        let mut children: HashMap<PathBuf, Vec<(String, u64)>> = HashMap::new();
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        for pm in page_meta.values() {
+            let parent = pm.file_path.parent().unwrap_or(&source_dir).to_path_buf();
+            let name = pm
+                .file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            children.entry(parent.clone()).or_default().push((name, pm.hash));
+            let mut cur = parent;
+            loop {
+                dirs.insert(cur.clone());
+                if cur == source_dir {
+                    break;
+                }
+                let Some(next) = cur.parent() else { break };
+                if !next.starts_with(&source_dir) {
+                    break;
+                }
+                cur = next.to_path_buf();
+            }
+        }
+
+        let mut ordered: Vec<PathBuf> = dirs.into_iter().collect();
+        ordered.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        let mut dir_hash: HashMap<PathBuf, u64> = HashMap::new();
+        for dir in ordered {
+            let mut entries = children.remove(&dir).unwrap_or_default();
+            let mut subdirs: Vec<(String, u64)> = Vec::new();
+            if let Ok(list) = std::fs::read_dir(&dir) {
+                for entry in list.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if let Some(h) = dir_hash.get(&path) {
+                            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                                subdirs.push((name.to_string(), *h));
+                            }
+                        }
+                    }
+                }
+            }
+            entries.extend(subdirs);
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut buf = String::new();
+            for (name, hash) in entries {
+                push_field(&mut buf, &name);
+                push_field(&mut buf, &format!("{:016x}", hash));
+            }
+            let h = fnv1a_hash(buf.as_bytes());
+            if let Some(parent) = dir.parent() {
+                if parent.starts_with(&source_dir) && parent != dir {
+                    children
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .push((
+                            dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string(),
+                            h,
+                        ));
+                }
+            }
+            dir_hash.insert(dir, h);
+        }
+
+        Self {
+            source_dir,
+            dir_hash,
+        }
+    }
+
+    pub fn signature(&self, scopes: &[String], page_meta: &HashMap<String, PageMeta>) -> u64 {
+        if scopes.is_empty() {
+            return 0;
+        }
+        let mut buf = String::new();
+        for scope in scopes {
+            push_field(&mut buf, scope);
+            if let Some(root) = scope.strip_prefix("root:") {
+                let dir = if root == "/" {
+                    self.source_dir.clone()
+                } else if let Some(stripped) = root.strip_prefix('/') {
+                    self.source_dir.join(stripped)
+                } else {
+                    self.source_dir.join(root.replace('.', "/"))
+                };
+                push_field(
+                    &mut buf,
+                    &format!("{:016x}", self.dir_hash.get(&dir).copied().unwrap_or(0)),
+                );
+            } else if let Some(page) = scope.strip_prefix("page:") {
+                if let Some(pm) = page_meta.get(page) {
+                    push_field(&mut buf, &format!("{:016x}", pm.hash));
+                } else {
+                    let base = self.source_dir.join(page.replace('.', "/"));
+                    let mut found = 0u64;
+                    for pm in page_meta.values() {
+                        if pm.file_path == base.with_extension("wiki")
+                            || pm.file_path == base.with_extension("md")
+                            || pm.file_path == base
+                        {
+                            found = pm.hash;
+                            break;
+                        }
+                    }
+                    push_field(&mut buf, &format!("{:016x}", found));
+                }
+            }
+        }
+        fnv1a_hash(buf.as_bytes())
+    }
+}
+
 pub fn scope_signature(
     scopes: &[String],
     page_meta: &HashMap<String, PageMeta>,
@@ -293,7 +415,7 @@ pub fn refs_signature(refs: &HashMap<String, String>) -> u64 {
 
 pub fn final_signature(body_sig: u64, search_js_sig: u64, bundle_sig: u64) -> u64 {
     let mut buf = String::new();
-    push_field(&mut buf, "final-v1");
+    push_field(&mut buf, "final-v2");
     push_field(&mut buf, &format!("{:016x}", body_sig));
     push_field(&mut buf, &format!("{:016x}", search_js_sig));
     push_field(&mut buf, &format!("{:016x}", bundle_sig));
@@ -336,7 +458,7 @@ pub fn dependent_dirty_pages(
     hierarchy_sig: u64,
     listing_sig: u64,
     refs_sig: u64,
-    source_dir: &Path,
+    scope_index: &ScopeIndex,
 ) -> HashSet<String> {
     if !previous.complete {
         return page_meta.keys().cloned().collect();
@@ -359,8 +481,8 @@ pub fn dependent_dirty_pages(
             .get(slug)
             .map(|sig| *sig != dep.meta_sig)
             .unwrap_or(true);
-        let scope_changed = !dep.scopes.is_empty()
-            && scope_signature(&dep.scopes, page_meta, source_dir) != dep.scope_sig;
+        let scope_changed =
+            !dep.scopes.is_empty() && scope_index.signature(&dep.scopes, page_meta) != dep.scope_sig;
         if meta_changed
             || scope_changed
             || (dep.flags & DEP_HIERARCHY != 0 && hierarchy_changed)

@@ -93,7 +93,7 @@ COMMANDS:
     author ls                List registered authors
     author new/set           <author> -w/--wiki <wiki> -n/--name <name> -u/--url <url>
     author rm                <author>
-    build                    <wiki>[.<page>] [--rebuild] [--clean] [--no-minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
+    build                    <wiki>[.<page>] [--rebuild] [--hard] [--cold] [--minify] [-c] [-d] [-t] [-s] [-a] [-C/--cache <dir>] [-j/--jobs <N>]
     serve                    <wiki> [-p/--port <port>]
 FLAGS:
   -h, --help    Show this help""" >&2
@@ -458,11 +458,15 @@ FLAGS:
             target="${WIKIS[0]:-}"
         fi
         
-        local o_cont="" o_dist="" o_tmpl="" o_stat="" o_assets="" o_cache="" o_jobs="" no_minify=0 clean=0
+        local o_cont="" o_dist="" o_tmpl="" o_stat="" o_assets="" o_cache="" o_jobs="" no_minify=0 clean=0 full=0 no_cache=0 hard=0 cold=0 minify=0
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --no-minify) no_minify=1; shift ;;
                 --clean) clean=1; shift ;;
+                --full|--fresh|--no-cache) cold=1; shift ;;
+                --hard) hard=1; shift ;;
+                --cold) cold=1; shift ;;
+                --minify) minify=1; shift ;;
                 -c|--contents) o_cont="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
                 -d|--dist) o_dist="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
                 -t|--templates|--template) o_tmpl="$2"; shift 2 ;;
@@ -514,7 +518,6 @@ FLAGS:
         
         local cache_dir="${o_cache:-$BUILDDIR/.cache}"
         local force_rebuild=$rebuild
-        (( clean == 1 )) && force_rebuild=1
         local max_jobs="${o_jobs:-}"
         [[ -z "$max_jobs" ]] && max_jobs="$(nproc 2>/dev/null || echo 4)"
         (( max_jobs < 1 )) && max_jobs=4
@@ -563,6 +566,9 @@ FLAGS:
         (( force_rebuild == 1 )) && builder_args+=(--rebuild)
         (( no_minify == 1 )) && builder_args+=(--no-minify)
         (( clean == 1 )) && builder_args+=(--clean)
+        (( hard == 1 )) && builder_args+=(--hard)
+        (( cold == 1 )) && builder_args+=(--cold)
+        (( minify == 1 )) && builder_args+=(--minify)
 
         "$builder_bin" "${builder_args[@]}"
     }   
@@ -848,7 +854,7 @@ FLAGS:
                         declare -p WIKIS >/dev/null 2>&1 && COMPREPLY=( $(compgen -W "${WIKIS[*]}" -- "$cur") )
                     fi
                 elif [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "--contents --dist --templates --template --static --assets --cache --jobs --rebuild --clean --no-minify" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "--contents --dist --templates --template --static --assets --cache --jobs --rebuild --hard --cold --minify --no-minify" -- "$cur") )
                 fi
                 ;;
         esac

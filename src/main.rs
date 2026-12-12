@@ -16,7 +16,6 @@ use parser::parse_page_body;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, RwLock};
@@ -53,7 +52,14 @@ fn main() {
 
     let mut force_rebuild = cfg.force_rebuild;
     let clean_output = cfg.clean_output;
-
+    let fresh_cache = cfg.fresh_cache;
+    let hard_cache = cfg.hard_cache;
+    let force_restore = cfg.force_restore;
+    if fresh_cache {
+        clear_all_caches(&cfg);
+    } else if hard_cache {
+        clear_incremental_caches(&cfg);
+    }
     // 1. Check template + builder binary + registration config content fingerprint
     let mut tmpl_hash = compute_tree_fingerprint(&[
         cfg.template_dir.clone(),
@@ -95,6 +101,7 @@ fn main() {
 
     // 2. Sync _static only if static fingerprint changed or force_rebuild
     sync_static_if_needed(&cfg, force_rebuild);
+    parser::sync_builtin_assets(&cfg.build_dir);
     mark!("static");
 
     // 3. Bundle & minify CSS/JS referenced by {{ wiki.head }}
@@ -114,32 +121,54 @@ fn main() {
         sync_assets_if_needed(&cfg, force_rebuild);
     }
     mark!("assets");
-    if !clean_output
+    if !fresh_cache
         && !template_changed
         && !bundle_changed
         && cfg.target_page.is_empty()
         && content_fp == old_content_fp.trim()
-        && cfg.build_dir.join("index.json").is_file()
-        && cfg.build_dir.join("defs.json").is_file()
-        && (cfg.domain.is_empty() || cfg.build_dir.join("sitemap.xml").is_file())
     {
         let cached_deps = deps::DepCache::load(&cfg.cache_dir.join("rust_deps.cache"));
-        if cached_deps.complete
+        let caches_complete = cached_deps.complete
             && cached_deps.pages.keys().all(|slug| {
-                cfg.build_dir
-                    .join(format!("{}.html", slug.replace('.', "/")))
+                cfg.cache_dir
+                    .join(format!("{}_html.cache", slug))
                     .is_file()
                     && cfg
                         .cache_dir
-                        .join(format!("{}_rust.idx", slug))
+                        .join(format!("{}_html.sig", slug))
                         .is_file()
-            })
+                    && cfg.cache_dir.join(format!("{}_rust.idx", slug)).is_file()
+            });
+        if caches_complete
+            && cfg.cache_dir.join("rust_search_manifest.json").is_file()
+            && cfg.cache_dir.join("search_shards").is_dir()
+            && cfg.cache_dir.join("rust_defs_manifest.json").is_file()
+            && cfg.cache_dir.join("defs_shards").is_dir()
+            && (cfg.domain.is_empty() || cfg.cache_dir.join("rust_sitemap.xml").is_file())
         {
-            eprintln!(
-                "wiki:success: Wiki '{}' is up to date (no changes detected).",
-                cfg.wiki_name
-            );
-            return;
+            let outputs_complete = cached_deps.pages.keys().all(|slug| {
+                cfg.build_dir
+                    .join(format!("{}.html", slug.replace('.', "/")))
+                    .is_file()
+            }) && cfg.build_dir.join("index.json").is_file()
+                && cfg.build_dir.join("defs.json").is_file()
+                && (cfg.domain.is_empty() || cfg.build_dir.join("sitemap.xml").is_file());
+
+            if outputs_complete && !force_restore {
+                eprintln!(
+                    "wiki:success: Wiki '{}' is up to date (no changes detected).",
+                    cfg.wiki_name
+                );
+                return;
+            }
+
+            if restore_cached_site(&cfg, &cached_deps) {
+                eprintln!(
+                    "wiki:success: Restored cached build for '{}'.",
+                    cfg.wiki_name
+                );
+                return;
+            }
         }
     }
 
@@ -150,7 +179,7 @@ fn main() {
 
     // Load cached metadata & refs if available
     let meta_cache_path = cfg.cache_dir.join("rust_meta.cache");
-    let cached_entries = if clean_output {
+    let cached_entries = if fresh_cache {
         HashMap::new()
     } else {
         load_meta_cache(&meta_cache_path)
@@ -386,8 +415,9 @@ fn main() {
     );
     let listing_sig = deps::listing_signature(&page_meta, &dir_weights);
     let refs_sig = deps::refs_signature(&refs);
+    let scope_index = deps::ScopeIndex::new(&page_meta, &cfg.source_dir);
     let deps_cache_path = cfg.cache_dir.join("rust_deps.cache");
-    let previous_deps = if clean_output {
+    let previous_deps = if fresh_cache {
         deps::DepCache::default()
     } else {
         deps::DepCache::load(&deps_cache_path)
@@ -402,7 +432,7 @@ fn main() {
             hierarchy_sig,
             listing_sig,
             refs_sig,
-            &cfg.source_dir,
+            &scope_index,
         )
     };
 
@@ -422,11 +452,7 @@ fn main() {
                 let dep = previous_deps.pages.get(slug);
                 let flags = dep.map(|d| d.flags).unwrap_or(0);
                 let scopes = dep.map(|d| d.scopes.as_slice()).unwrap_or(&[]);
-                let scope_sig = if scopes.is_empty() {
-                    0
-                } else {
-                    deps::scope_signature(scopes, &page_meta, &cfg.source_dir)
-                };
+                let scope_sig = scope_index.signature(scopes, &page_meta);
                 Some((
                     slug.clone(),
                     deps::body_signature(
@@ -539,6 +565,15 @@ fn main() {
         }
     }
 
+    let path_hashes: HashMap<PathBuf, u64> = page_meta
+        .values()
+        .map(|pm| (pm.file_path.clone(), pm.hash))
+        .collect();
+    let path_slugs: HashMap<PathBuf, String> = page_meta
+        .values()
+        .map(|pm| (pm.file_path.clone(), pm.slug.clone()))
+        .collect();
+
     let mut ctx = WikiContext {
         cfg: cfg.clone(),
         omni,
@@ -547,6 +582,8 @@ fn main() {
         nested_pages,
         sorted_pages_leaf_first,
         page_meta,
+        path_hashes,
+        path_slugs,
         dir_weights,
         is_dir_page,
         dir_best_page,
@@ -558,6 +595,7 @@ fn main() {
         wiki_menu_html: String::new(),
         wiki_featured_html: String::new(),
         search_js,
+        block_cache_version: fnv1a_hash(format!("{}\x1f{:016x}", tmpl_hash, refs_sig).as_bytes()),
     };
 
     ctx.wiki_featured_html = build_featured_html(&ctx);
@@ -688,7 +726,7 @@ fn main() {
     }
 
     // 12. Merge search index & defs.json in memory
-    let mut merged_index: BTreeMap<String, String> = BTreeMap::new();
+    let mut merged_shards: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut defs_records: Vec<DefRecord> = Vec::new();
     let mut fresh_map: HashMap<String, PageRenderOutput> = rendered_outputs
         .into_inner()
@@ -698,9 +736,14 @@ fn main() {
         .collect();
 
     for p in &ctx.pages {
+        let category = p.rfind('.').map(|i| &p[..i]).unwrap_or(".");
+        let shard = format!("shard-{:03}", fnv1a_hash(category.as_bytes()) % 64);
         if let Some(fresh) = fresh_map.remove(p) {
             for (k, v) in fresh.search_entries {
-                merged_index.entry(k).or_default().push_str(&v);
+                merged_shards
+                    .entry((k, shard.clone()))
+                    .or_default()
+                    .push_str(&v);
             }
             for (k, tk) in fresh.title_keys {
                 block_title_keys.entry(k).or_insert(tk);
@@ -710,7 +753,10 @@ fn main() {
             read_page_idx_cache(&ctx.cfg.cache_dir, p)
         {
             for (k, v) in entries {
-                merged_index.entry(k).or_default().push_str(&v);
+                merged_shards
+                    .entry((k, shard.clone()))
+                    .or_default()
+                    .push_str(&v);
             }
             for (k, tk) in tkeys {
                 block_title_keys.entry(k).or_insert(tk);
@@ -724,8 +770,9 @@ fn main() {
         let search_path = ctx.cfg.build_dir.join("index.json");
         let defs_path = ctx.cfg.build_dir.join("defs.json");
         let cache_dir = &ctx.cfg.cache_dir;
-        s.spawn(move || write_search_index_json(&search_path, &merged_index));
-        s.spawn(move || write_defs_index_json(&defs_path, cache_dir, &defs_records));
+        let use_cache = true;
+        s.spawn(move || write_search_index_json(&search_path, cache_dir, use_cache, &merged_shards));
+        s.spawn(move || write_defs_index_json(&defs_path, cache_dir, use_cache, &defs_records));
         write_sitemap_xml(&ctx);
     });
     mark!("outputs");
@@ -762,7 +809,7 @@ fn render_single_page(
     if let (Some(sig), true) = (final_sig, idx_cache.is_file()) {
         if let Some(cached_html) = read_html_cache(&html_cache_path, sig) {
             if !out_path.is_file() {
-                write_final_html(&out_path, &cached_html, &ctx.cfg);
+                write_cached_html(&out_path, &cached_html, &ctx.cfg);
                 println!("wiki:success: Cached -> {}", out_path.display());
             }
             return None;
@@ -798,6 +845,8 @@ fn render_single_page(
         list_html_map: HashMap::new(),
         page_title_keys: HashMap::new(),
         defs: Vec::new(),
+        block_cache_in: HashMap::new(),
+        block_cache_out: HashMap::new(),
     };
 
     let body_html = if let Some(body) = cached_body {
@@ -849,11 +898,7 @@ fn render_single_page(
     };
 
     let rendered = render_template(&state, raw_layout, &body_html, &raw_content);
-    let token_html = if ctx.cfg.minify_html {
-        minify::minify_html(&rendered.html)
-    } else {
-        rendered.html
-    };
+    let unminified_html = rendered.html;
     let body_sig = body_sig.unwrap_or_else(|| {
         deps::body_signature(
             build_version,
@@ -869,8 +914,8 @@ fn render_single_page(
         write_body_cache(&body_cache_path, body_sig, &body_html);
     }
     let final_sig = deps::final_signature(body_sig, search_js_sig, bundle_sig);
-    write_html_cache(&html_cache_path, final_sig, &token_html);
-    write_final_html(&out_path, &token_html, &ctx.cfg);
+    write_html_cache(&html_cache_path, final_sig, &unminified_html);
+    write_cached_html(&out_path, &unminified_html, &ctx.cfg);
     println!("wiki:success: Rendered -> {}", out_path.display());
 
     if body_reused {
@@ -1067,122 +1112,229 @@ fn extract_latex_from_source<F: FnMut(bool, &str)>(text: &str, cb: &mut F) {
     }
 }
 
-fn write_search_index_json(path: &Path, map: &BTreeMap<String, String>) {
-    let mut out = String::from("{");
-    let mut first = true;
-    for (k, v) in map {
-        let trimmed = v.trim_end_matches('\n').trim_end_matches(',');
-        if !first {
-            out.push(',');
+fn write_if_changed(path: &Path, content: &str) -> bool {
+    if let Ok(old) = fs::read_to_string(path) {
+        if old == content {
+            return false;
         }
-        first = false;
-        out.push_str(&format!("\"{}\": [ {} ]", k, trimmed));
     }
-    out.push('}');
-    let _ = fs::write(path, out);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, content);
+    true
 }
 
-fn write_defs_index_json(path: &Path, cache_dir: &Path, defs: &[DefRecord]) {
-    let mut sig_buf = String::from("defs-v1\x1f");
-    for def in defs {
-        sig_buf.push_str(&def.ref_key);
-        sig_buf.push('\x1f');
-        sig_buf.push_str(&def.url);
-        sig_buf.push('\x1f');
-        sig_buf.push_str(&def.related);
-        sig_buf.push('\x1e');
-    }
-    let sig = fnv1a_hash(sig_buf.as_bytes());
-    let hash_path = cache_dir.join("rust_defs.hash");
-    let cached_json = cache_dir.join("rust_defs.json");
-    let sig_matches = fs::read_to_string(&hash_path)
-        .map(|old| old.trim() == format!("{:016x}", sig))
-        .unwrap_or(false);
+fn def_shard_id(key: &str) -> String {
+    let shard = fnv1a_hash(key.as_bytes()) % 256;
+    format!("shard-{:03}", shard)
+}
 
-    if sig_matches {
-        if path.is_file() {
-            println!("wiki:success: defs index unchanged -> {}", path.display());
-            return;
-        }
-        if cached_json.is_file() && fs::copy(&cached_json, path).is_ok() {
-            println!("wiki:success: Cached defs index -> {}", path.display());
-            return;
-        }
-    }
-
-    if defs.is_empty() {
-        let body = "{\n}\n";
-        let _ = fs::write(path, body);
-        let _ = fs::write(&cached_json, body);
-        let _ = fs::write(&hash_path, format!("{:016x}\n", sig));
-        println!("wiki:success: Generated defs index -> {}", path.display());
+fn remove_json_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            remove_json_files(&p);
+            let _ = fs::remove_dir(&p);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn write_search_index_json(
+    path: &Path,
+    cache_dir: &Path,
+    use_cache: bool,
+    shards: &BTreeMap<(String, String), String>,
+) {
+    let Some(build_root) = path.parent() else {
+        return;
+    };
+    let search_root = build_root.join("search");
+    let cache_root = cache_dir.join("search_shards");
+    let _ = fs::create_dir_all(&search_root);
+    let _ = fs::create_dir_all(&cache_root);
+
+    let mut manifest_shards: Vec<(String, String)> = Vec::new();
+    for ((kind, shard), chunk) in shards {
+        let items = chunk.trim_end_matches('\n').trim_end_matches(',');
+        let body = format!(
+            "{{\"type\":\"{}\",\"items\":[{}]}}\n",
+            json_escape(kind),
+            items
+        );
+        let rel = format!("{}/{}.json", kind, shard);
+        let out_path = search_root.join(&rel);
+        let cache_path = cache_root.join(&rel);
+        write_if_changed(&out_path, &body);
+        if use_cache {
+            write_if_changed(&cache_path, &body);
+        }
+        manifest_shards.push((kind.clone(), format!("/search/{}", rel)));
     }
 
-    let mut keys_order: Vec<String> = Vec::new();
-    let mut defs_urls: HashMap<String, String> = HashMap::new();
-    let mut defs_deps: HashMap<String, Vec<String>> = HashMap::new();
-    let mut defs_rdeps: HashMap<String, Vec<String>> = HashMap::new();
-    let mut seen_deps: HashSet<(String, String)> = HashSet::new();
-    let mut seen_rdeps: HashSet<(String, String)> = HashSet::new();
-    let mut slug_cache: HashMap<&str, String> = HashMap::new();
-
-    for def in defs {
-        let ref_key = &def.ref_key;
-        if !defs_urls.contains_key(ref_key) {
-            defs_urls.insert(ref_key.clone(), def.url.clone());
-            keys_order.push(ref_key.clone());
+    let mut manifest = String::from("{\n  \"version\": 2,\n  \"shards\": [");
+    for (i, (kind, url)) in manifest_shards.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
         }
+        manifest.push_str(&format!(
+            "\n    {{\"type\":\"{}\",\"url\":\"{}\"}}",
+            json_escape(kind),
+            json_escape(url)
+        ));
+    }
+    manifest.push_str("\n  ]\n}\n");
+    write_if_changed(path, &manifest);
+    if use_cache {
+        write_if_changed(&cache_dir.join("rust_search_manifest.json"), &manifest);
+    }
+    println!(
+        "wiki:success: Generated sharded search index -> {}",
+        search_root.display()
+    );
+}
 
-        if !def.related.is_empty() {
-            for item in def.related.split(',') {
-                let r_raw = item.trim().strip_prefix("def.").unwrap_or(item.trim());
-                if !r_raw.is_empty() {
-                    let r = match slug_cache.get(r_raw) {
-                        Some(cached) => cached.clone(),
+fn write_defs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, defs: &[DefRecord]) {
+    let Some(build_root) = path.parent() else {
+        return;
+    };
+    let defs_root = build_root.join("defs");
+    let cache_shards = cache_dir.join("defs_shards");
+    let cache_sigs = cache_dir.join("defs_sigs");
+    let _ = fs::create_dir_all(&defs_root);
+    let _ = fs::create_dir_all(&cache_shards);
+    let _ = fs::create_dir_all(&cache_sigs);
+    let layout_path = cache_dir.join("rust_defs_shard_layout");
+    let layout = "fixed-256-v2";
+    if fs::read_to_string(&layout_path).unwrap_or_default().trim() != layout {
+        remove_json_files(&defs_root);
+        remove_json_files(&cache_shards);
+        let _ = fs::remove_dir_all(&cache_sigs);
+        let _ = fs::create_dir_all(&cache_sigs);
+        let _ = fs::write(&layout_path, format!("{}\n", layout));
+    }
+
+    let mut grouped: BTreeMap<String, Vec<&DefRecord>> = BTreeMap::new();
+    for def in defs {
+        grouped
+            .entry(def_shard_id(&def.ref_key))
+            .or_default()
+            .push(def);
+    }
+
+    let mut shard_names: Vec<String> = Vec::new();
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+
+    for (shard, records) in grouped {
+        let mut urls: HashMap<String, String> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen_deps: HashSet<(String, String)> = HashSet::new();
+        let mut slug_cache: HashMap<&str, String> = HashMap::new();
+        for def in &records {
+            let key = def.ref_key.clone();
+            if !urls.contains_key(&key) {
+                urls.insert(key.clone(), def.url.clone());
+                order.push(key.clone());
+            }
+            if !def.related.is_empty() {
+                for item in def.related.split(',') {
+                    let raw = item.trim().strip_prefix("def.").unwrap_or(item.trim());
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let slug = match slug_cache.get(raw) {
+                        Some(s) => s.clone(),
                         None => {
-                            let slug = slugify(r_raw);
-                            slug_cache.insert(r_raw, slug.clone());
-                            slug
+                            let s = slugify(raw);
+                            slug_cache.insert(raw, s.clone());
+                            s
                         }
                     };
-                    if !r.is_empty() {
-                        if seen_deps.insert((ref_key.clone(), r.clone())) {
-                            defs_deps
-                                .entry(ref_key.clone())
-                                .or_default()
-                                .push(format!("\"{}\"", r));
-                        }
-                        if seen_rdeps.insert((r.clone(), ref_key.clone())) {
-                            defs_rdeps
-                                .entry(r)
-                                .or_default()
-                                .push(format!("\"{}\"", ref_key));
-                        }
+                    if !slug.is_empty() && seen_deps.insert((key.clone(), slug.clone())) {
+                        deps.entry(key.clone()).or_default().push(slug);
                     }
                 }
             }
         }
+
+        let mut sig_buf = String::from("defs-shard-v1\x1f");
+        for key in &order {
+            sig_buf.push_str(key);
+            sig_buf.push('\x1f');
+            sig_buf.push_str(urls.get(key).map(|s| s.as_str()).unwrap_or(""));
+            sig_buf.push('\x1f');
+            for d in deps.get(key).map(|v| v.as_slice()).unwrap_or(&[]) {
+                sig_buf.push_str(d);
+                sig_buf.push('\x1e');
+            }
+            sig_buf.push('\x1f');
+        }
+        let sig = fnv1a_hash(sig_buf.as_bytes());
+        let safe = shard.replace('/', "_");
+        let sig_path = cache_sigs.join(format!("{}.sig", safe));
+        let shard_path = defs_root.join(format!("{}.json", shard));
+        let cache_shard_path = cache_shards.join(format!("{}.json", shard));
+        let sig_matches = use_cache
+            && fs::read_to_string(&sig_path)
+                .map(|old| old.trim() == format!("{:016x}", sig))
+                .unwrap_or(false)
+            && shard_path.is_file();
+
+        if !sig_matches {
+            let mut out = String::from("{");
+            for (i, key) in order.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "\n  \"{}\": {{ \"url\": \"{}\", \"deps\": [{}] }}",
+                    json_escape(key),
+                    json_escape(urls.get(key).map(|s| s.as_str()).unwrap_or("")),
+                    deps.get(key)
+                        .map(|v| v.iter().map(|d| format!("\"{}\"", json_escape(d))).collect::<Vec<_>>().join(","))
+                        .unwrap_or_default()
+                ));
+            }
+            out.push_str("\n}\n");
+            write_if_changed(&shard_path, &out);
+            write_if_changed(&cache_shard_path, &out);
+            let _ = fs::write(&sig_path, format!("{:016x}\n", sig));
+        }
+
+        for key in order {
+            keys.entry(key).or_insert_with(|| shard.clone());
+        }
+        shard_names.push(shard);
     }
 
-    let mut out = String::from("{");
-    for (i, k) in keys_order.iter().enumerate() {
+    let mut manifest = String::from("{\n  \"version\": 1,\n  \"shards\": [");
+    for (i, shard) in shard_names.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            manifest.push(',');
         }
-        let u = defs_urls.get(k).map(|s| s.as_str()).unwrap_or("");
-        let deps = defs_deps.get(k).map(|v| v.join(",")).unwrap_or_default();
-        let rdeps = defs_rdeps.get(k).map(|v| v.join(",")).unwrap_or_default();
-        out.push_str(&format!(
-            "\n  \"{}\": {{ \"url\": \"{}\", \"deps\": [ {} ], \"rdeps\": [ {} ] }}",
-            k, u, deps, rdeps
+        manifest.push_str(&format!("\"{}\"", json_escape(shard)));
+    }
+    manifest.push_str("],\n  \"keys\": {");
+    for (i, (key, shard)) in keys.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(&format!(
+            "\n    \"{}\": \"{}\"",
+            json_escape(key),
+            json_escape(shard)
         ));
     }
-    out.push_str("\n}\n");
-    let _ = fs::write(path, &out);
-    let _ = fs::write(&cached_json, out);
-    let _ = fs::write(&hash_path, format!("{:016x}\n", sig));
-    println!("wiki:success: Generated defs index -> {}", path.display());
+    manifest.push_str("\n  }\n}\n");
+    write_if_changed(path, &manifest);
+    write_if_changed(&cache_dir.join("rust_defs_manifest.json"), &manifest);
+    println!("wiki:success: Generated sharded defs index -> {}", defs_root.display());
 }
 fn write_sitemap_xml(ctx: &WikiContext) {
     if ctx.cfg.domain.is_empty() {
@@ -1210,7 +1362,8 @@ fn write_sitemap_xml(ctx: &WikiContext) {
     }
     xml.push_str("</urlset>\n");
     let out_p = ctx.cfg.build_dir.join("sitemap.xml");
-    let _ = fs::write(&out_p, xml);
+    let _ = fs::write(&out_p, &xml);
+    let _ = fs::write(ctx.cfg.cache_dir.join("rust_sitemap.xml"), xml);
     println!("wiki:success: Generated sitemap -> {}", out_p.display());
 }
 
@@ -1326,6 +1479,173 @@ fn collect_wiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn clear_all_caches(cfg: &Config) {
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("defs_shards"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("defs_sigs"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("search_shards"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("block_html"));
+    let _ = fs::remove_dir_all(cfg.cache_dir.join("lists"));
+    let Ok(entries) = fs::read_dir(&cfg.cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let remove = matches!(
+            name.as_ref(),
+            "rust_meta.cache"
+                | "rust_static.hash"
+                | "rust_assets.hash"
+                | "rust_tmpl.hash"
+                | "rust_deps.cache"
+                | "rust_content.hash"
+                | "rust_bundle.hash"
+                | "rust_options.hash"
+                | "rust_defs.hash"
+                | "rust_defs.json"
+                | "rust_defs_manifest.json"
+                | "rust_defs_shard_layout"
+                | "rust_index.json"
+                | "rust_search_manifest.json"
+                | "rust_sitemap.xml"
+                | "latex.cache"
+        ) || name.ends_with("_rust.idx")
+            || name.ends_with("_body.cache")
+            || name.ends_with("_html.cache")
+            || name.ends_with("_html.sig");
+        if remove {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn clear_incremental_caches(cfg: &Config) {
+    let Ok(entries) = fs::read_dir(&cfg.cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let remove = matches!(
+            name.as_ref(),
+            "rust_meta.cache" | "rust_options.hash" | "latex.cache"
+        ) || name.ends_with("_body.cache");
+        if remove {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn restore_cached_site(cfg: &Config, dep_cache: &deps::DepCache) -> bool {
+    let slugs: Vec<String> = dep_cache.pages.keys().cloned().collect();
+    let queue = Mutex::new(slugs.into_iter());
+    let ok = Mutex::new(true);
+    let jobs = cfg.jobs.max(1);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            let queue_ref = &queue;
+            let ok_ref = &ok;
+            s.spawn(move || loop {
+                let next = {
+                    let mut queue = queue_ref.lock().unwrap();
+                    queue.next()
+                };
+                let Some(slug) = next else { break };
+                let cache_path = cfg.cache_dir.join(format!("{}_html.cache", slug));
+                let out_path = cfg
+                    .build_dir
+                    .join(format!("{}.html", slug.replace('.', "/")));
+                if !cfg.minify_html && out_path.is_file() {
+                    continue;
+                }
+                if let Some(parent) = out_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if cfg.minify_html {
+                    match fs::read_to_string(&cache_path) {
+                        Ok(html) => {
+                            let minified = minify::minify_html(&html);
+                            write_output_html(&out_path, &minified);
+                        }
+                        Err(_) => {
+                            *ok_ref.lock().unwrap() = false;
+                            break;
+                        }
+                    }
+                } else {
+                    let tmp = out_path.with_extension("restore.tmp");
+                    let _ = fs::remove_file(&tmp);
+                    let linked = fs::hard_link(&cache_path, &tmp).is_ok()
+                        && fs::rename(&tmp, &out_path).is_ok();
+                    if !linked {
+                        let _ = fs::remove_file(&tmp);
+                        if fs::copy(&cache_path, &out_path).is_err() {
+                            *ok_ref.lock().unwrap() = false;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if !*ok.lock().unwrap() {
+        return false;
+    }
+
+    let index_target = cfg.build_dir.join("index.json");
+    if !index_target.is_file()
+        && fs::copy(cfg.cache_dir.join("rust_search_manifest.json"), &index_target).is_err()
+    {
+        return false;
+    }
+    let search_dir = cfg.build_dir.join("search");
+    let cache_search = cfg.cache_dir.join("search_shards");
+    if cache_search.is_dir() && copy_dir_recursive(&cache_search, &search_dir).is_err() {
+        return false;
+    }
+    let defs_target = cfg.build_dir.join("defs.json");
+    if !defs_target.is_file()
+        && fs::copy(cfg.cache_dir.join("rust_defs_manifest.json"), &defs_target).is_err()
+    {
+        return false;
+    }
+    let defs_dir = cfg.build_dir.join("defs");
+    let cache_defs = cfg.cache_dir.join("defs_shards");
+    if cache_defs.is_dir() && copy_dir_recursive(&cache_defs, &defs_dir).is_err() {
+        return false;
+    }
+    let lists_dir = cfg.build_dir.join("lists");
+    let cache_lists = cfg.cache_dir.join("lists");
+    if cache_lists.is_dir() {
+        if let Ok(entries) = fs::read_dir(&cache_lists) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_dir() && src.join("manifest.json").is_file() {
+                    let dst = lists_dir.join(entry.file_name());
+                    if copy_listing_dir(&src, &dst).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if !cfg.domain.is_empty() {
+        let target = cfg.build_dir.join("sitemap.xml");
+        if !target.is_file()
+            && fs::copy(cfg.cache_dir.join("rust_sitemap.xml"), target).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn remove_deleted_page_outputs(
     cfg: &Config,
     cached_entries: &HashMap<String, CachedMetaEntry>,
@@ -1346,6 +1666,7 @@ fn remove_deleted_page_outputs(
         let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_rust.idx", slug)));
         let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_body.cache", slug)));
         let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_html.cache", slug)));
+        let _ = fs::remove_file(cfg.cache_dir.join(format!("{}_html.sig", slug)));
     }
 }
 
@@ -1568,6 +1889,27 @@ fn find_cwebp_bin(wiki_dir: &Path) -> Option<PathBuf> {
         return Some(PathBuf::from("cwebp"));
     }
     None
+}
+
+fn copy_listing_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst.join("chunks"))?;
+    let manifest = src.join("manifest.json");
+    if manifest.is_file() {
+        fs::copy(&manifest, dst.join("manifest.json"))?;
+    }
+    let src_chunks = src.join("chunks");
+    let dst_chunks = dst.join("chunks");
+    let Ok(entries) = fs::read_dir(&src_chunks) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        fs::copy(&path, dst_chunks.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1797,51 +2139,50 @@ fn read_page_idx_cache(
 }
 
 fn html_cache_has_sig(path: &Path, expected_sig: u64) -> bool {
-    let Ok(file) = fs::File::open(path) else {
+    let sig_path = path.with_extension("sig");
+    let Ok(text) = fs::read_to_string(sig_path) else {
         return false;
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut header = String::new();
-    if reader.read_line(&mut header).is_err() {
-        return false;
-    }
-    header
-        .strip_prefix("SIG\t")
-        .and_then(|sig| u64::from_str_radix(sig.trim(), 16).ok())
-        == Some(expected_sig)
+    u64::from_str_radix(text.trim(), 16).ok() == Some(expected_sig)
 }
 
 fn read_html_cache(path: &Path, expected_sig: u64) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let (header, body) = text.split_once('\n')?;
-    let sig = header.strip_prefix("SIG\t")?;
-    if u64::from_str_radix(sig.trim(), 16).ok()? == expected_sig {
-        Some(body.to_string())
-    } else {
-        None
+    if !html_cache_has_sig(path, expected_sig) {
+        return None;
     }
+    fs::read_to_string(path).ok()
 }
 
 fn write_html_cache(path: &Path, sig: u64, html: &str) {
-    let mut out = String::with_capacity(html.len() + 32);
-    out.push_str(&format!("SIG\t{:016x}\n", sig));
-    out.push_str(html);
-    let _ = fs::write(path, out);
-}
-
-fn finalize_html(html: &str, cfg: &Config) -> String {
-    if !html.contains("%%WIKI_BUILD_") {
-        return html.to_string();
+    let sig_path = path.with_extension("sig");
+    let _ = fs::write(sig_path, format!("{:016x}\n", sig));
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, html).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return;
     }
-    html.replace("%%WIKI_BUILD_YEAR%%", &cfg.build_year)
-        .replace("%%WIKI_BUILD_NOW%%", &cfg.build_now)
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::write(path, html);
 }
 
-fn write_final_html(path: &Path, token_html: &str, cfg: &Config) {
+fn write_cached_html(path: &Path, unminified: &str, cfg: &Config) {
+    if cfg.minify_html {
+        let minified = minify::minify_html(unminified);
+        write_output_html(path, &minified);
+    } else {
+        write_output_html(path, unminified);
+    }
+}
+
+fn write_output_html(path: &Path, html: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, finalize_html(token_html, cfg));
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, html).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::write(path, html);
 }
 
 fn read_body_cache(path: &Path, expected_sig: u64) -> Option<String> {
@@ -1916,6 +2257,9 @@ fn parse_cli() -> Config {
         .unwrap_or(4);
     let mut force_rebuild = false;
     let mut clean_output = false;
+    let mut fresh_cache = false;
+    let mut hard_cache = false;
+    let mut force_restore = false;
     let mut minify_html = true;
 
     let mut i = 1;
@@ -1970,8 +2314,26 @@ fn parse_cli() -> Config {
                 i += 1;
             }
             "--clean" => {
+                clean_output = true;
+                i += 1;
+            }
+            "--full" | "--fresh" | "--no-cache" => {
                 force_rebuild = true;
                 clean_output = true;
+                fresh_cache = true;
+                i += 1;
+            }
+            "--cold" => {
+                force_rebuild = true;
+                clean_output = true;
+                hard_cache = true;
+                force_restore = true;
+                i += 1;
+            }
+            "--hard" => {
+                force_rebuild = true;
+                hard_cache = true;
+                force_restore = true;
                 i += 1;
             }
             "--minify" => {
@@ -2011,6 +2373,9 @@ fn parse_cli() -> Config {
         jobs,
         force_rebuild,
         clean_output,
+        fresh_cache,
+        hard_cache,
+        force_restore,
         minify_html,
         build_year,
         build_now,

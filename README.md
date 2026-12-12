@@ -2,7 +2,7 @@
 
 # About
 
-**`wiki`** is a fast, full-featured static site and personal knowledge base generator built for the [Omni Shell Framework](../omni/README.md). It compiles `.md` and `.wiki` files into self-contained, interlinked HTML websites featuring incremental content-fingerprint caching, parallel multi-job builds, server-side LaTeX math rendering (`bin/latex`), SVG node-edge diagram generation, structured knowledge blocks, semantic cross-references, dynamic page/block listings and counters, a client-side search index (`index.json`), a definition graph (`defs.json`), optional `sitemap.xml` generation, a built-in HTTP preview server (`bin/server`) with watch mode, and Vim syntax/autocompletion support (`utils/vim/`).
+**`wiki`** is a fast, full-featured static site and personal knowledge base generator built for the [Omni Shell Framework](../omni/README.md). It compiles `.md` and `.wiki` files into self-contained, interlinked HTML websites featuring incremental content-fingerprint caching, parallel multi-job builds, server-side LaTeX math rendering (`bin/latex`), SVG node-edge diagram generation, structured knowledge blocks, semantic cross-references, dynamic page/block listings and counters, sharded client-side search (`index.json` + `search/`) and definition graph (`defs.json` + `defs/`) data, optional `sitemap.xml` generation, a built-in HTTP preview server (`bin/server`) with watch mode, and Vim syntax/autocompletion support (`utils/vim/`).
 
 ## Key Features
 
@@ -15,7 +15,7 @@
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
 - **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
-- **Search, Definitions & Sitemap Outputs**: Generates `index.json` for client-side search, `defs.json` for definition relationships, and `sitemap.xml` when a domain is configured.
+- **Search, Definitions & Sitemap Outputs**: Generates a sharded client-side search index (`index.json` + `search/`), a sharded definition graph (`defs.json` + `defs/`), and `sitemap.xml` when a domain is configured. Large listings are delivered as paginated, content-addressed chunks (`lists/`).
 - **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`), buffer-word autocompletion, and formatting shortcuts (`filetype/wiki.vim`) for `.wiki` files.
 
 ---
@@ -89,11 +89,14 @@ wiki build <wiki_name> [-j|--jobs <N>]
 # Re-render all pages, reusing caches and unchanged outputs where possible
 wiki build <wiki_name> --rebuild
 
-# Remove the output directory and build from scratch
-wiki build <wiki_name> --clean
+# Clear incremental caches, keep dist/, and restore compiled pages
+wiki build <wiki_name> --hard
 
-# Keep the generated HTML unminified (useful for debugging)
-wiki build <wiki_name> --no-minify
+# Remove dist/ and incremental caches, restore the complete compiled site
+wiki build <wiki_name> --cold
+
+# Minify restored/generated HTML (publish/polish)
+wiki build <wiki_name> --minify
 
 # Print per-phase build timings
 WIKI_TIMINGS=1 wiki build <wiki_name>
@@ -123,7 +126,7 @@ Without `--watch`, `wiki serve` requires an existing output directory. With `--w
 
 The bundled `bin/builder` is compiled with `-C opt-level=3 -C strip=debuginfo`. Use the same flags when recompiling it manually; an unoptimized debug build can make full rebuilds several times slower.
 
-Build outputs include the compiled HTML tree, `index.json` (search data), `defs.json` (definition graph), `_static/` (copied static files plus generated bundles), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
+Build outputs include the compiled HTML tree, `index.json` (search shard manifest), `search/` (search shards), `defs.json` (definition shard manifest), `defs/` (definition shards), `lists/` (paginated listing chunks), `_static/` (copied static files plus generated bundles), `_assets/` (copied/converted assets), and `sitemap.xml` when a domain is configured. PNG/JPEG assets are converted to WebP when `cwebp` is available.
 
 ### CSS/JS Bundling & Minification
 
@@ -476,12 +479,14 @@ The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is a
 ## 5. Build Outputs & Cache
 
 - HTML files are written under the output directory using the page slug path (for example `notes.intro` -> `notes/intro.html`).
-- `--rebuild` forces all pages through the build pipeline but reuses cached page bodies and final HTML when their signatures are unchanged, and skips rewriting unchanged output files. If sources, templates, the builder, static files, and assets are all unchanged, it returns immediately as up to date. Use `--clean` when the output directory itself must be removed first and caches should be bypassed.
-- `index.json` contains the client-side search index for pages, tags, and blocks.
-- `defs.json` contains definition URLs and dependency/reverse-dependency relationships. It is built directly from structured per-page definition records. A cached copy (`rust_defs.json`) and record signature (`rust_defs.hash`) let unchanged builds reuse the file instead of regenerating it.
+- `--rebuild` forces all pages through the build pipeline but reuses cached page bodies and final HTML when their signatures are unchanged, and skips rewriting unchanged output files. If sources, templates, the builder, static files, and assets are all unchanged, it returns immediately as up to date. Use `--clean` to remove the output directory first while still reusing caches. `--full`/`--fresh`/`--no-cache` clear the wiki caches, remove the output directory, and rebuild every page from source before repopulating fresh caches.
+- `index.json` is a small manifest for sharded search data under `search/`. Shards are generated incrementally and loaded lazily by the client.
+- `defs.json` is a manifest for sharded definition data under `defs/`. Each shard contains definition URLs and dependency edges. Shards and their signatures are cached, so only changed shards are rewritten.
+- Page listings (`list.pages`) and block listings (`list.block.*`, plus legacy `list.<type>` aliases) with more than 200 items are emitted as a small placeholder plus a manifest and content-addressed chunks under `lists/`. The client fetches only the chunks needed for the visible page and renders pagination controls; the first 200 items are also server-rendered for no-JS use. Unchanged source files and chunk contents are reused instead of rewritten. Paginated page listings keep a directory prefix on each entry so hierarchy is still visible.
+- Definition blocks are cached individually under the cache directory (`block_html/`). When one definition in a large page changes, unchanged definition blocks are restored from this cache instead of being re-rendered.
 - `sitemap.xml` is generated when the wiki has a `domain` configured.
 - `_static/` mirrors the static directory; `_assets/` mirrors the assets directory and may contain generated WebP files.
-- The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, rendered page bodies (`*_body.cache`), final tokenized HTML (`*_html.cache`), source tree fingerprints (`rust_content.hash`), bundle fingerprints (`rust_bundle.hash`), structured definition records, the content dependency graph (`rust_deps.cache`), and a cached `defs.json` used by incremental builds. Use `--clean` to remove the output directory and bypass caches, or `-C|--cache <dir>` to place the cache elsewhere.
+- The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, rendered page bodies (`*_body.cache`), final HTML (`*_html.cache` plus `*_html.sig`), per-definition block HTML (`block_html/`), listing chunks (`lists/`), source tree fingerprints (`rust_content.hash`), bundle fingerprints (`rust_bundle.hash`), sharded definition/search caches (`defs_shards/`, `search_shards/`), and the content dependency graph (`rust_deps.cache`). `--hard` clears incremental caches while keeping compiled pages and restores them; `--cold` also removes `dist/` before restoring the complete compiled site. Use `--full`/`--fresh`/`--no-cache` for a true from-source rebuild, or `-C|--cache <dir>` to place the cache elsewhere.
 
 ---
 

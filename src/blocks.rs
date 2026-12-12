@@ -1,7 +1,7 @@
 use crate::diagram::render_diagram;
 use crate::model::{
-    char_len, get_or_render_latex, get_style_attr, html_escape, json_escape, resolve_wiki_ref,
-    slugify, strip_quotes, DefRecord, RenderState,
+    char_len, fnv1a_hash, get_or_render_latex, get_style_attr, html_escape, json_escape,
+    resolve_wiki_ref, slugify, strip_quotes, CachedBlock, DefRecord, RenderState,
 };
 use crate::parser::{parse_block_field, parse_inline_code_only};
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,9 @@ use std::fmt::Write as _;
 use std::process::Command;
 
 pub fn dispatch_block(state: &mut RenderState, bname: &str, buffer: &[String]) -> String {
+    if bname == "def" {
+        return render_def_block_cached(state, bname, buffer);
+    }
     match bname {
         "def" => render_block_core(state, "def", buffer),
         "table" => render_block_table(state, buffer),
@@ -250,6 +253,7 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     ));
 
     let page_url = format!("/{}.html#{}", state.pagename.replace('.', "/"), anchor_id);
+    let mut def_record: Option<DefRecord> = None;
     if bname == "def" {
         let raw_id = block_vals
             .get("__id__")
@@ -261,7 +265,7 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
             } else {
                 slugify(raw_id)
             };
-            state.defs.push(DefRecord {
+            def_record = Some(DefRecord {
                 ref_key: def_ref_key,
                 url: page_url.clone(),
                 related: block_vals.get("related").cloned().unwrap_or_default(),
@@ -338,13 +342,17 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     html_out.push_str("    </fields>\n</block>\n");
     json_s.push_str("},\n");
 
+    if let Some(def) = def_record.clone() {
+        state.defs.push(def);
+    }
+
     state
         .search_index_map
         .entry(bname.to_string())
         .or_default()
         .push_str(&json_s);
 
-    if !state.page_title_keys.contains_key(bname) {
+    let title_key = if !state.page_title_keys.contains_key(bname) {
         let tk = if !first_content_key.is_empty() {
             first_content_key
         } else if !block_keys.is_empty() {
@@ -352,19 +360,222 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
         } else {
             bname.to_string()
         };
-        state.page_title_keys.insert(bname.to_string(), tk);
-    }
+        state.page_title_keys.insert(bname.to_string(), tk.clone());
+        Some((bname.to_string(), tk))
+    } else {
+        None
+    };
 
+    let list_html = format!(
+        "<li><a href=\"#{}\">{}</a></li>\n",
+        anchor_id, block_title
+    );
     state
         .list_html_map
         .entry(bname.to_string())
         .or_default()
-        .push_str(&format!(
-            "<li><a href=\"#{}\">{}</a></li>\n",
-            anchor_id, block_title
-        ));
+        .push_str(&list_html);
+
+    if bname == "def" {
+        let cached = CachedBlock {
+            html: html_out.clone(),
+            json: json_s,
+            def: def_record,
+            list_html,
+            title_key,
+        };
+        let key = block_cache_key(state, bname, buffer);
+        state.block_cache_out.insert(key, cached.clone());
+        write_block_cache(&state.ctx.cfg.cache_dir, key, &cached);
+    }
 
     html_out
+}
+
+fn block_cache_key(state: &RenderState, bname: &str, buffer: &[String]) -> u64 {
+    let mut buf = String::with_capacity(128);
+    buf.push_str("wbc2\x1f");
+    buf.push_str(&format!("{:016x}\x1f", state.ctx.block_cache_version));
+    buf.push_str(&state.pagename);
+    buf.push('\x1f');
+    buf.push_str(&state.current_dir);
+    buf.push('\x1f');
+    buf.push_str(&format!(
+        "{}\x1f{}\x1f",
+        state.page_table_count, state.page_diagram_count
+    ));
+    buf.push_str(bname);
+    buf.push('\x1f');
+    for line in buffer {
+        buf.push_str(line);
+        buf.push('\x1e');
+    }
+    fnv1a_hash(buf.as_bytes())
+}
+
+fn block_cache_path(cache_dir: &std::path::Path, key: u64) -> std::path::PathBuf {
+    cache_dir
+        .join("block_html")
+        .join(format!("{:02x}", key & 0xff))
+        .join(format!("{:016x}.cache", key))
+}
+
+fn render_def_block_cached(
+    state: &mut RenderState,
+    bname: &str,
+    buffer: &[String],
+) -> String {
+    let key = block_cache_key(state, bname, buffer);
+    if let Some(cached) = state.block_cache_in.get(&key).cloned() {
+        return replay_cached_block(state, bname, cached);
+    }
+    if let Some(cached) = state.block_cache_out.get(&key).cloned() {
+        return replay_cached_block(state, bname, cached);
+    }
+    let path = block_cache_path(&state.ctx.cfg.cache_dir, key);
+    if let Some(cached) = read_block_cache(&path) {
+        state.block_cache_in.insert(key, cached.clone());
+        return replay_cached_block(state, bname, cached);
+    }
+    render_block_core(state, bname, buffer)
+}
+
+fn replay_cached_block(state: &mut RenderState, bname: &str, cached: CachedBlock) -> String {
+    if let Some(def) = cached.def {
+        state.defs.push(def);
+    }
+    if !cached.json.is_empty() {
+        state
+            .search_index_map
+            .entry(bname.to_string())
+            .or_default()
+            .push_str(&cached.json);
+    }
+    if !cached.list_html.is_empty() {
+        state
+            .list_html_map
+            .entry(bname.to_string())
+            .or_default()
+            .push_str(&cached.list_html);
+    }
+    if let Some((k, v)) = cached.title_key {
+        state.page_title_keys.entry(k).or_insert(v);
+    }
+    cached.html
+}
+
+fn push_u32(out: &mut Vec<u8>, v: usize) {
+    out.extend_from_slice(&(v as u32).to_le_bytes());
+}
+
+fn push_cache_str(out: &mut Vec<u8>, s: &str) {
+    push_u32(out, s.len());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn write_block_cache(cache_dir: &std::path::Path, key: u64, cached: &CachedBlock) {
+    let path = block_cache_path(cache_dir, key);
+    if path.is_file() {
+        return;
+    }
+    let mut out = Vec::with_capacity(cached.html.len() + cached.json.len() + 128);
+    out.extend_from_slice(b"WBC2");
+    push_cache_str(&mut out, &cached.html);
+    push_cache_str(&mut out, &cached.json);
+    push_cache_str(&mut out, &cached.list_html);
+    match &cached.def {
+        Some(def) => {
+            out.push(1);
+            push_cache_str(&mut out, &def.ref_key);
+            push_cache_str(&mut out, &def.url);
+            push_cache_str(&mut out, &def.related);
+        }
+        None => out.push(0),
+    }
+    match &cached.title_key {
+        Some((k, v)) => {
+            out.push(1);
+            push_cache_str(&mut out, k);
+            push_cache_str(&mut out, v);
+        }
+        None => out.push(0),
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("{}.tmp", suffix));
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+struct BlockCacheReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BlockCacheReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let raw = self.take(4)?;
+        let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}
+
+fn read_block_cache(path: &std::path::Path) -> Option<CachedBlock> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 4 || &data[..4] != b"WBC2" {
+        return None;
+    }
+    let mut r = BlockCacheReader {
+        buf: &data,
+        pos: 4,
+    };
+    let html = r.string()?;
+    let json = r.string()?;
+    let list_html = r.string()?;
+    let def = if r.u8()? == 1 {
+        Some(DefRecord {
+            ref_key: r.string()?,
+            url: r.string()?,
+            related: r.string()?,
+        })
+    } else {
+        None
+    };
+    let title_key = if r.u8()? == 1 {
+        Some((r.string()?, r.string()?))
+    } else {
+        None
+    };
+    Some(CachedBlock {
+        html,
+        json,
+        def,
+        list_html,
+        title_key,
+    })
 }
 
 fn apply_def_hook(

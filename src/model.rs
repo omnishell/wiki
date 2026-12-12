@@ -21,6 +21,9 @@ pub struct Config {
     pub jobs: usize,
     pub force_rebuild: bool,
     pub clean_output: bool,
+    pub fresh_cache: bool,
+    pub hard_cache: bool,
+    pub force_restore: bool,
     pub minify_html: bool,
     pub build_year: String,
     pub build_now: String,
@@ -66,6 +69,8 @@ pub struct WikiContext {
     pub nested_pages: Vec<String>,
     pub sorted_pages_leaf_first: Vec<String>,
     pub page_meta: HashMap<String, PageMeta>,
+    pub path_hashes: HashMap<PathBuf, u64>,
+    pub path_slugs: HashMap<PathBuf, String>,
     pub dir_weights: HashMap<String, String>,
     pub is_dir_page: HashSet<String>,
     pub dir_best_page: HashMap<String, String>,
@@ -77,6 +82,7 @@ pub struct WikiContext {
     pub wiki_menu_html: String,
     pub wiki_featured_html: String,
     pub search_js: String,
+    pub block_cache_version: u64,
 }
 
 #[derive(Default)]
@@ -97,6 +103,15 @@ pub struct DefRecord {
     pub related: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CachedBlock {
+    pub html: String,
+    pub json: String,
+    pub def: Option<DefRecord>,
+    pub list_html: String,
+    pub title_key: Option<(String, String)>,
+}
+
 pub struct RenderState<'a> {
     pub ctx: &'a WikiContext,
     pub pagename: String,
@@ -110,6 +125,8 @@ pub struct RenderState<'a> {
     pub list_html_map: HashMap<String, String>,
     pub page_title_keys: HashMap<String, String>,
     pub defs: Vec<DefRecord>,
+    pub block_cache_in: HashMap<u64, CachedBlock>,
+    pub block_cache_out: HashMap<u64, CachedBlock>,
 }
 
 pub fn slugify(input: &str) -> String {
