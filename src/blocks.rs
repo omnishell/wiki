@@ -310,18 +310,21 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
     }
 
     for k in &block_keys {
-        if matches!(
-            k.as_str(),
-            "__id__" | "__context__" | "__entry__" | "related" | "__refs__" | "diagrams"
-        ) {
+        // These fields are metadata, not rendered in the block body.
+        if matches!(k.as_str(), "__id__" | "__context__" | "__entry__") {
             continue;
         }
         let orig_v = block_vals.get(k).map(|s| s.as_str()).unwrap_or("");
-        // Search shards keep a compact text version of each field. Raw wiki
-        // markup (long cross-references, emphasis, whitespace) made them much
-        // larger than needed and the search UI only displays the title.
-        let search_v = compact_search_text(orig_v, 1000);
-        let _ = write!(json_s, ",\"{}\":\"{}\"", k, json_escape(&search_v));
+        // Search shards omit redundant fields (related refs and diagrams are
+        // already indexed through their own records), but those fields still
+        // have to be rendered in the block body.
+        if !matches!(k.as_str(), "related" | "__refs__" | "diagrams") {
+            // Search shards keep a compact text version of each field. Raw wiki
+            // markup (long cross-references, emphasis, whitespace) made them much
+            // larger than needed and the search UI only displays the title.
+            let search_v = compact_search_text(orig_v, 1000);
+            let _ = write!(json_s, ",\"{}\":\"{}\"", k, json_escape(&search_v));
+        }
 
         let dk_raw = display_keys.get(k).map(|s| s.as_str()).unwrap_or("");
         if dk_raw.is_empty() {
