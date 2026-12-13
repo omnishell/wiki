@@ -17,7 +17,7 @@
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
 - **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
-- **Search, Definitions & Sitemap Outputs**: Generates a sharded client-side search index (`index.json` + `search/`), a sharded definition graph (`defs.json` + `defs/`), and `sitemap.xml` when a domain is configured. Large listings are delivered as paginated, content-addressed chunks (`lists/`).
+- **Search, Definitions, References & Sitemap Outputs**: Generates a sharded client-side search index (`index.json` + `search/`), a sharded definition graph (`defs.json` + `defs/`), a sharded bibliography index for `block.ref` (`refs.json` + `refs/`), and `sitemap.xml` when a domain is configured. Large listings are delivered as paginated, content-addressed chunks (`lists/`).
 - **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`), buffer-word autocompletion, and formatting shortcuts (`filetype/wiki.vim`) for `.wiki` files.
 
 ---
@@ -134,7 +134,7 @@ Build outputs include the compiled HTML tree, `index.json` (search shard manifes
 
 During each build, the files referenced by the `css` and `js` arguments of `{{ wiki.head }}` are bundled and minified automatically:
 
-- Each unique CSS/JS entry list produces one bundle file next to its first entry under `_static/`, named like `<name>.<hash>.bundle.min.css` or `<name>.<hash>.bundle.min.js`.
+- Each unique CSS/JS entry list produces one bundle file next to its first entry under `_static/`, named like `<name>.<hash>.bundle.min.css` or `<name>.<hash>.bundle.min.js`. The hash covers the rendered bundle content, so changing an imported file produces a new URL that can be cached immutably.
 - CSS `@import` rules that resolve to local static files are inlined recursively. Remote imports and `layer()`/`supports()` imports are preserved and kept at the top of the bundle.
 - JS static `import`/`export ... from` dependencies are resolved recursively and bundled with a small module runtime; dynamic `import()` calls are left untouched.
 - The generated HTML links to the bundle instead of the original entry files. If an entry cannot be resolved or uses unsupported module syntax, the original links are kept as a fallback.
@@ -248,7 +248,11 @@ output tree. Credentials are read from the environment:
 
 Supported target kinds are `local` (`-B/--path`), `rsync` (`-B/--path`, uses
 `rsync -rlt --checksum --delete`), `s3` (`curl` with AWS SigV4), and
-`ftp`/`ftps` (`curl`).
+`ftp`/`ftps` (`curl`). S3 uploads set sensible `Cache-Control` headers by
+default: hash-named bundles are immutable for a year, search/definition/
+reference shards and assets are cached for a day, while HTML and the JSON
+manifests are revalidated. Set `--cache-control` on a target to override the
+policy.
 
 ---
 
@@ -572,6 +576,7 @@ The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is a
 - `--rebuild` forces all pages through the build pipeline but reuses cached page bodies and final HTML when their signatures are unchanged, and skips rewriting unchanged output files. If sources, templates, the builder, static files, and assets are all unchanged, it returns immediately as up to date. Use `--clean` to remove the output directory first while still reusing caches. `--full`/`--fresh`/`--no-cache` clear the wiki caches, remove the output directory, and rebuild every page from source before repopulating fresh caches.
 - `index.json` is a small manifest for sharded search data under `search/`. Shards store a compact, whitespace-normalized text blob (wiki references collapse to their labels and long pages are capped), are generated incrementally, and are loaded lazily by the client. Page/tag shards are prioritized so the search box becomes usable before the rest of the index arrives; shard URLs are build-versioned for safe HTTP caching.
 - `defs.json` is a small manifest for sharded definition data under `defs/`. Definition shards contain URLs and dependency edges, and clients locate the shard for a key deterministically with FNV-1a (`shardCount`) instead of downloading a full key map. Shards and their signatures are cached, so only changed shards are rewritten.
+- `refs.json` is the analogous manifest for bibliography data under `refs/`. Each shard stores reference records (title, authors, date, links, and precomputed BibTeX). Browsers locate a `block.ref` shard deterministically with FNV-1a, so manifests stay tiny even with thousands of references; the client fetches only the shard for the clicked reference.
 - Page listings (`list.pages`) and block listings (`list.block.*`, plus legacy `list.<type>` aliases) with more than 200 items are emitted as a small placeholder plus a manifest and content-addressed chunks under `lists/`. The client fetches only the chunks needed for the visible page and renders pagination controls; the first 200 items are also server-rendered for no-JS use. Unchanged source files and chunk contents are reused instead of rewritten. Paginated page listings keep a directory prefix on each entry so hierarchy is still visible.
 - Definition blocks are cached individually under the cache directory (`block_html/`). When one definition in a large page changes, unchanged definition blocks are restored from this cache instead of being re-rendered.
 - `sitemap.xml` is generated when the wiki has a `domain` configured.

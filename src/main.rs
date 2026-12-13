@@ -518,6 +518,7 @@ fn main() {
 
     // 6. Instantaneous short-circuit if nothing changed!
     if !force_rebuild
+        && !bundle_changed
         && dirty_count == 0
         && deleted_count == 0
         && dep_dirty.is_empty()
@@ -550,6 +551,7 @@ fn main() {
         .iter()
         .filter(|p| {
             let normally_needed = force_rebuild
+                || bundle_changed
                 || !cfg.target_page.is_empty()
                 || page_meta.get(*p).map(|m| m.dirty).unwrap_or(true)
                 || dep_dirty.contains(*p);
@@ -1411,7 +1413,7 @@ fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &
     let _ = fs::create_dir_all(&cache_shards);
     let _ = fs::create_dir_all(&cache_sigs);
     let layout_path = cache_dir.join("rust_refs_shard_layout");
-    let layout = "fixed-64-v1";
+    let layout = "fixed-64-v2";
     if fs::read_to_string(&layout_path).unwrap_or_default().trim() != layout {
         remove_json_files(&refs_root);
         remove_json_files(&cache_shards);
@@ -1430,8 +1432,7 @@ fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &
     }
 
     let mut shard_names: Vec<String> = Vec::new();
-    let mut build_sig = String::from("defs-manifest-v3\x1f");
-    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_sig = String::from("refs-manifest-v3\x1f");
 
     for (shard, unique) in grouped {
         let mut sig_buf = String::from("refs-shard-v1\x1f");
@@ -1492,31 +1493,23 @@ fn write_refs_index_json(path: &Path, cache_dir: &Path, use_cache: bool, refs: &
             let _ = fs::write(&sig_path, format!("{:016x}\n", sig));
         }
 
-        for key in unique.keys() {
-            keys.entry(key.clone()).or_insert_with(|| shard.clone());
-        }
         shard_names.push(shard);
     }
 
-    let mut manifest = String::from("{\n  \"version\": 1,\n  \"shards\": [");
+    // Like defs, the manifest stays tiny: clients compute the shard for a key
+    // with FNV-1a instead of downloading a full key map.
+    let build_hash = fnv1a_hash(build_sig.as_bytes());
+    let mut manifest = format!(
+        "{{\n  \"version\": 3,\n  \"build\": \"{:016x}\",\n  \"shardCount\": 64,\n  \"hash\": \"fnv1a64\",\n  \"shards\": [",
+        build_hash
+    );
     for (i, shard) in shard_names.iter().enumerate() {
         if i > 0 {
             manifest.push(',');
         }
         manifest.push_str(&format!("\"{}\"", json_escape(shard)));
     }
-    manifest.push_str("],\n  \"keys\": {");
-    for (i, (key, shard)) in keys.iter().enumerate() {
-        if i > 0 {
-            manifest.push(',');
-        }
-        manifest.push_str(&format!(
-            "\n    \"{}\": \"{}\"",
-            json_escape(key),
-            json_escape(shard)
-        ));
-    }
-    manifest.push_str("\n  }\n}\n");
+    manifest.push_str("]\n}\n");
     write_if_changed(path, &manifest);
     if use_cache {
         write_if_changed(&cache_dir.join("rust_refs_manifest.json"), &manifest);

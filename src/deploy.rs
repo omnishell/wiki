@@ -971,6 +971,33 @@ fn s3_credentials(target: &Target) -> Option<(String, String)> {
     Some((access, secret))
 }
 
+
+/// Default caching policy for deployed files. Explicit target `cache_control`
+/// always wins; otherwise immutable bundles and versioned shards can be cached
+/// for a long time while HTML and manifests are revalidated.
+fn cache_control_for(rel: &str, target: &Target) -> String {
+    let explicit = target.get("cache_control");
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if rel.ends_with(".html") || rel == "index.json" || rel == "defs.json" || rel == "refs.json" {
+        return "no-cache".to_string();
+    }
+    if rel.starts_with("_static/") && rel.contains(".bundle.min.") {
+        return "public, max-age=31536000, immutable".to_string();
+    }
+    if rel.starts_with("search/") || rel.starts_with("defs/") || rel.starts_with("refs/") {
+        return "public, max-age=86400".to_string();
+    }
+    if rel.starts_with("_assets/") {
+        return "public, max-age=86400".to_string();
+    }
+    if rel == "sitemap.xml" {
+        return "public, max-age=3600".to_string();
+    }
+    "public, max-age=3600".to_string()
+}
+
 fn s3_url(target: &Target, rel: &str) -> String {
     let mut key = String::new();
     if !target.prefix().is_empty() {
@@ -1022,10 +1049,9 @@ fn deploy_s3(dist: &Path, target: &Target) -> bool {
                 .arg(format!("x-amz-acl: {}", target.get("acl")));
         }
         cmd.arg("-H").arg(format!("Content-Type: {}", ctype));
-        if !target.get("cache_control").is_empty() {
-            cmd.arg("-H")
-                .arg(format!("Cache-Control: {}", target.get("cache_control")));
-        }
+        let cache_control = cache_control_for(rel, target);
+        cmd.arg("-H")
+            .arg(format!("Cache-Control: {}", cache_control));
         cmd.arg("-T").arg(src).arg(s3_url(target, rel));
         match run_curl(cmd) {
             Ok(true) => {

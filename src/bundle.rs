@@ -225,6 +225,7 @@ pub fn prepare_bundles(cfg: &Config, omni: &OmniEnv) -> Bundles {
     }
 
     let mut bundles = Bundles::default();
+    let mut generated: Vec<String> = Vec::new();
 
     for key in css_sets {
         let items: Vec<String> = key.split('\u{1f}').map(|s| s.to_string()).collect();
@@ -233,7 +234,9 @@ pub fn prepare_bundles(cfg: &Config, omni: &OmniEnv) -> Bundles {
             if write_if_changed(&out_path, &content) {
                 println!("wiki:success: Bundled CSS -> {}", out_path.display());
             }
-            let url = format!("/_static/{}", rel_path.to_string_lossy().replace('\\', "/"));
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let url = format!("/_static/{}", rel);
+            generated.push(rel);
             bundles.css.insert(key, url);
         }
     }
@@ -245,12 +248,32 @@ pub fn prepare_bundles(cfg: &Config, omni: &OmniEnv) -> Bundles {
             if write_if_changed(&out_path, &content) {
                 println!("wiki:success: Bundled JS -> {}", out_path.display());
             }
-            let url = format!("/_static/{}", rel_path.to_string_lossy().replace('\\', "/"));
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let url = format!("/_static/{}", rel);
+            generated.push(rel);
             bundles.js.insert(key, url);
         }
     }
 
+    cleanup_old_bundles(cfg, &generated);
     bundles
+}
+
+fn cleanup_old_bundles(cfg: &Config, current: &[String]) {
+    let cache_path = cfg.cache_dir.join("rust_bundle_files");
+    let old = fs::read_to_string(&cache_path).unwrap_or_default();
+    let current_set: HashSet<&str> = current.iter().map(|s| s.as_str()).collect();
+    for line in old.lines() {
+        let line = line.trim();
+        if line.is_empty() || current_set.contains(line) {
+            continue;
+        }
+        let path = cfg.build_dir.join("_static").join(line);
+        let _ = fs::remove_file(path);
+    }
+    let mut out = current.join("\n");
+    out.push('\n');
+    let _ = fs::write(cache_path, out);
 }
 
 fn entry_paths(cfg: &Config, items: &[String]) -> Option<Vec<PathBuf>> {
@@ -263,7 +286,6 @@ fn entry_paths(cfg: &Config, items: &[String]) -> Option<Vec<PathBuf>> {
 
 fn build_css_bundle(cfg: &Config, items: &[String], key: &str) -> Option<(PathBuf, String)> {
     let paths = entry_paths(cfg, items)?;
-    let rel_path = bundle_rel_path(cfg, &paths[0], "css", key);
     let mut imports: Vec<String> = Vec::new();
     let mut body = String::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -277,7 +299,12 @@ fn build_css_bundle(cfg: &Config, items: &[String], key: &str) -> Option<(PathBu
     } else {
         format!("{}\n{}", imports.join("\n"), body)
     };
-    Some((rel_path, minify_css(&combined)))
+    let content = minify_css(&combined);
+    // Include the rendered content in the filename so a content change produces
+    // a new immutable URL instead of reusing the old bundle name.
+    let hash_key = format!("{}\x1f{}", key, content);
+    let rel_path = bundle_rel_path(cfg, &paths[0], "css", &hash_key);
+    Some((rel_path, content))
 }
 
 fn resolve_css_import(cfg: &Config, base: &Path, spec: &str) -> Option<PathBuf> {
@@ -1581,7 +1608,6 @@ fn collect_js_modules(
 
 fn build_js_bundle(cfg: &Config, items: &[String], key: &str) -> Option<(PathBuf, String)> {
     let paths = entry_paths(cfg, items)?;
-    let rel_path = bundle_rel_path(cfg, &paths[0], "js", key);
     let mut modules: HashMap<PathBuf, (usize, String)> = HashMap::new();
     let mut order: Vec<PathBuf> = Vec::new();
     let mut visiting: HashSet<PathBuf> = HashSet::new();
@@ -1636,5 +1662,10 @@ fn build_js_bundle(cfg: &Config, items: &[String], key: &str) -> Option<(PathBuf
     }
     out.push_str("})();");
 
-    Some((rel_path, minify_js(&out)))
+    let content = minify_js(&out);
+    // Content-addressed bundle name: a JS change produces a new URL, which is
+    // safe to cache immutably.
+    let hash_key = format!("{}\x1f{}", key, content);
+    let rel_path = bundle_rel_path(cfg, &paths[0], "js", &hash_key);
+    Some((rel_path, content))
 }
