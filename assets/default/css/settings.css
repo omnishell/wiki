@@ -1,0 +1,101 @@
+/* Settings panel, themes and content alignment controls. */
+#settings-toggle {
+    color: var(--fg);
+    display: flex;
+}
+
+#settings-toggle:hover, #settings-toggle[aria-expanded="true"] {
+    color: var(--blue2);
+}
+
+.settings-modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background-color: rgba(0, 0, 0, 0.85);
+    z-index: 2000;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 15vh;
+}
+
+.settings-modal-content {
+    background-color: var(--bg);
+    border: var(--border-solid);
+    padding: 20px;
+    width: 90%;
+    max-width: 600px;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+}
+
+.settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 10px;
+}
+
+.settings-label {
+    color: var(--fg);
+    white-space: nowrap;
+}
+
+.settings-segmented {
+    display: flex;
+    border: var(--border-solid);
+}
+
+.settings-select {
+    background: transparent;
+    color: inherit;
+    border: none;
+    outline: none;
+    cursor: pointer;
+    padding: 5px 7px;
+    font-family: var(--family-base);
+    font-size: var(--font-size);
+}
+
+.settings-select:focus,
+.settings-select:active {
+    color: var(--fg-focus) !important;
+    background-color: var(--bg-focus) !important;
+}
+
+.settings-segmented [role="radio"] {
+    background: var(--bg);
+    border: none;
+    color: var(--fg);
+    padding: 5px 7px;
+    cursor: pointer;
+    display: flex;
+}
+
+.settings-segmented [role="radio"] svg {
+    pointer-events: none;
+}
+
+.settings-segmented [role="radio"] + [role="radio"] {
+    border-left: var(--border-solid);
+}
+
+.settings-segmented [role="radio"][aria-checked="true"] {
+    background: var(--bg-hover);
+    color: var(--fg);
+}
+
+.settings-segmented [role="radio"]:focus-visible {
+    outline: none;
+}
+
+.settings-row:focus-within .settings-segmented [role="radio"][aria-checked="true"] {
+    background: var(--bg-focus);
+    color: var(--fg-focus);
+}

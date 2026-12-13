@@ -1,0 +1,73 @@
+/* Definition graph modal and graph drawing. */
+.term-modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background-color: rgba(0, 0, 0, 0.85);
+    z-index: 2000;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 15vh;
+}
+
+.term-modal-content {
+    background-color: var(--bg);
+    border: var(--border-solid);
+    padding: 20px;
+    width: 90%;
+    max-width: 800px;
+    max-height: 70vh;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+}
+
+#term-graph-container {
+    overflow: auto;
+    width: 100%;
+    display: flex;
+    justify-content: center;
+}
+
+.term-svg {
+    font-family: var(--family-diagram);
+}
+
+.term-path {
+    stroke: var(--gray4);
+    stroke-width: 1.5;
+}
+
+.term-path-circ {
+    stroke: var(--red);
+    stroke-width: 1.5;
+    stroke-dasharray: 4, 4;
+}
+
+.term-arrow-fill {
+    fill: var(--gray4);
+}
+
+.term-arrow-fill-circ {
+    fill: var(--red);
+}
+
+.term-rect {
+    fill: var(--bg-code);
+    stroke: var(--gray4);
+    stroke-width: 1.5;
+    cursor: pointer;
+}
+
+.term-text {
+    fill: var(--blue);
+    font-size: 13px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.term-link {
+    text-decoration: none;
+}

@@ -16,7 +16,7 @@
   - Anchors (`{{#id}}`), anchor links (`{{=id}}`), external topic/reference citations (`{{<topic>:<ref>:<label>}}`), block references (for example `{{def:abstract-algebra.group}}`), internal page links (`{{page:<slug>:<label>}}`), and author links (`{{ author id=<id> }}`).
 - **Dynamic Queries (`list.*` & `count.*`)**: Embed filtered, sorted lists or counts of pages and semantic blocks directly inside any page.
 - **Customizable Layouts, Partials & Includes**: Full HTML layout templates with page/frontmatter variables, automatic navigation menus (`wiki.menu`), breadcrumbs (`wiki.breadcrumb`), page table of contents (`toc`), search (`wiki.search`), settings (`wiki.settings`), help (`wiki.help`), authors (`wiki.author`), tags (`wiki.tags`), thumbnails (`wiki.thumb`), related pages (`wiki.related`), simple conditionals, and recursive HTML includes with `{{ include path=<path> }}`.
-- **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML.
+- **Bundled & Minified CSS/JS**: Local stylesheets and scripts referenced through `{{ wiki.head }}` are recursively bundled (`@import` for CSS, static `import`/`export ... from` for JS), minified, written under `_static/`, and loaded automatically by the generated HTML. Projects without local CSS/JS fall back to the built-in default theme in `assets/default/`.
 - **Search, Definitions, References & Sitemap Outputs**: Generates a sharded client-side search index (`index.json` + `search/`), a sharded definition graph (`defs.json` + `defs/`), a sharded bibliography index for `block.ref` (`refs.json` + `refs/`), and `sitemap.xml` when a domain is configured. Large listings are delivered as paginated, content-addressed chunks (`lists/`).
 - **Vim Integration (`utils/vim/`)**: Syntax highlighting (`syntax/wiki.vim`), buffer-word autocompletion, and formatting shortcuts (`filetype/wiki.vim`) for `.wiki` files.
 
@@ -139,6 +139,10 @@ During each build, the files referenced by the `css` and `js` arguments of `{{ w
 - JS static `import`/`export ... from` dependencies are resolved recursively and bundled with a small module runtime; dynamic `import()` calls are left untouched.
 - The generated HTML links to the bundle instead of the original entry files. If an entry cannot be resolved or uses unsupported module syntax, the original links are kept as a fallback.
 - Bundles are regenerated when their source files change. Original static files remain available under `_static/` for dynamic imports or direct links.
+
+### Default Static Assets
+
+The builder ships with a default theme under `assets/default/` (`css/`, `js/`, and `js/langs/`). During the build, default files are copied into `_static/` first and the project's `static/` directory is overlaid on top. Resolution also follows this precedence: project files always win over defaults, including files pulled in through CSS `@import` or JS `import` (for example, a project can override only `static/css/blocks.css` while the rest of the theme comes from `assets/default/`).
 
 ### HTML Minification
 
@@ -580,7 +584,7 @@ The form `{% if 'notes' in page.name and not page.name == "notes.index" %}` is a
 - Page listings (`list.pages`) and block listings (`list.block.*`, plus legacy `list.<type>` aliases) with more than 200 items are emitted as a small placeholder plus a manifest and content-addressed chunks under `lists/`. The client fetches only the chunks needed for the visible page and renders pagination controls; the first 200 items are also server-rendered for no-JS use. Unchanged source files and chunk contents are reused instead of rewritten. Paginated page listings keep a directory prefix on each entry so hierarchy is still visible.
 - Definition blocks are cached individually under the cache directory (`block_html/`). When one definition in a large page changes, unchanged definition blocks are restored from this cache instead of being re-rendered.
 - `sitemap.xml` is generated when the wiki has a `domain` configured.
-- `_static/` mirrors the static directory; `_assets/` mirrors the assets directory and may contain generated WebP files.
+- `_static/` mirrors the built-in default assets plus the project's static directory (project files override defaults by relative path); `_assets/` mirrors the assets directory and may contain generated WebP files.
 - The cache directory (by default `<dist>/.cache/`) stores per-page metadata, search-index fragments, rendered page bodies (`*_body.cache`), final HTML (`*_html.cache` plus `*_html.sig`), per-definition block HTML (`block_html/`), listing chunks (`lists/`), source tree fingerprints (`rust_content.hash`), bundle fingerprints (`rust_bundle.hash`), sharded definition/search caches (`defs_shards/`, `search_shards/`), and the content dependency graph (`rust_deps.cache`). `--hard` clears incremental caches while keeping compiled pages and restores them; `--cold` also removes `dist/` before restoring the complete compiled site. Use `--full`/`--fresh`/`--no-cache` for a true from-source rebuild, or `-C|--cache <dir>` to place the cache elsewhere.
 
 ---

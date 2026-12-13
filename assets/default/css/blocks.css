@@ -1,0 +1,311 @@
+/* Definition blocks, tables, images and collapsible content. */
+block {
+    display: flex;
+    flex-direction: column;
+    margin-bottom: 2rem;
+    margin-top: 2rem;
+    padding: 20px;
+    font-family: inherit;
+    background: var(--bg-code);
+    border: var(--border-code);
+    box-sizing: border-box;
+    max-width: 100%;
+}
+
+fields {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+}
+
+field {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    position: relative;
+    min-width: 0;
+}
+
+field:has(ul),
+field:has(ol),
+field:has(pre),
+field:has(.block-diagram-container),
+field:has(.diagram-container) {
+    flex-direction: column;
+}
+
+field:has(ul) prefix,
+field:has(ol) prefix,
+field:has(pre) prefix,
+field:has(.block-diagram-container) prefix,
+field:has(.diagram-container) prefix {
+    margin-bottom: 5px;
+}
+
+field:first-child {
+    margin-bottom: 5px;
+    flex-wrap: wrap;
+}
+
+field:not(:first-child) {
+    margin-left: 20px;
+    padding-left: 25px;
+    border-left: var(--border-solid);
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+
+field:not(:first-child)::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 1.2em;
+    width: 15px;
+    border-top: var(--border-solid);
+}
+
+field:not(:first-child):has(ul)::before,
+field:not(:first-child):has(ol)::before,
+field:not(:first-child):has(pre)::before,
+field:not(:first-child):has(.block-diagram-container)::before,
+field:not(:first-child):has(.diagram-container)::before {
+    top: 0.8em;
+}
+
+field:last-child {
+    border-left-color: transparent;
+}
+
+field:last-child::after {
+    content: "";
+    position: absolute;
+    left: calc(var(--thickness) * -1);
+    top: 0;
+    bottom: calc(100% - 1.2em - var(--thickness));
+    border-left: var(--border-solid);
+}
+
+field:last-child:has(ul)::after,
+field:last-child:has(ol)::after,
+field:last-child:has(pre)::after,
+field:last-child:has(.block-diagram-container)::after,
+field:last-child:has(.diagram-container)::after {
+    bottom: calc(100% - 0.8em - var(--thickness));
+}
+
+field > * > inline, field > * > ol li inline, field > * > ul li inline {
+    color: var(--purple2);
+    background-color: var(--gray3);
+}
+
+field .hljs, field pre code, field .nohighlight {
+    background: var(--gray3);
+}
+
+prefix {
+    color: var(--brown);
+    margin-right: 8px;
+    white-space: nowrap;
+}
+
+block field:first-child prefix {
+    color: var(--purple);
+}
+
+field > div[id^="text-"] {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    margin: 0;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
+field > div[id^="text-"] p {
+    margin: 0;
+    display: inline;
+}
+
+field > div[id^="text-"] ol {
+    margin: 12px 0 0 0;
+    padding-left: 0;
+    list-style-position: inside;
+}
+
+field > div[id^="text-"] ol li {
+    margin-bottom: 4px;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
+/*
+ * Nested lists: every additional level is indented relative to its parent so
+ * subitems are visually separated from the condition that introduces them.
+ */
+field > div[id^="text-"] ol ol,
+field > div[id^="text-"] ol ul,
+field > div[id^="text-"] ul ol,
+field > div[id^="text-"] ul ul {
+    margin-top: 6px;
+    padding-left: 2em;
+}
+
+/* block.def holds the most deeply nested mathematical conditions. */
+.block-def field > div[id^="text-"] ol ol,
+.block-def field > div[id^="text-"] ol ul,
+.block-def field > div[id^="text-"] ul ol,
+.block-def field > div[id^="text-"] ul ul {
+    padding-left: 2.5em;
+}
+
+field > div[id^="text-"] ul {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+field > div[id^="text-"] ul li {
+    position: relative;
+    padding-left: 25px;
+    border-left: var(--border-solid);
+    line-height: 1.6;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    margin-left: 15px;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
+field > div[id^="text-"] ul li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.9em;
+    width: 15px;
+    border-top: var(--border-solid);
+}
+
+field > div[id^="text-"] ul li:last-child {
+    border-left-color: transparent;
+}
+
+field > div[id^="text-"] ul li:last-child::after {
+    content: "";
+    position: absolute;
+    left: calc(var(--thickness) * -1);
+    top: 0;
+    bottom: calc(100% - 0.9em - var(--thickness));
+    border-left: var(--border-solid);
+}
+
+field a:hover {
+    text-decoration: var(--decoration);
+}
+
+field > * > inline, field > * > ol li inline, field > * > ul li inline {
+    color: var(--purple2);
+    background-color: var(--gray3);
+}
+
+.block-context {
+    color: var(--purple2);
+    text-decoration: var(--decoration);
+}
+.block-context-delimiter {
+    color: var(--brown);
+}
+
+table {
+    color: var(--fg);
+    border-collapse: collapse;
+    width: auto;
+    max-width: 100%;
+    display: block;
+    overflow-x: auto;
+    white-space: nowrap;
+}
+
+table th, table td {
+    border: none;
+    padding: 0;
+    text-align: left;
+    vertical-align: top;
+}
+
+table tr td p, table tr th p {
+    padding: 0;
+    margin: 0;
+}
+
+.captioned-table {
+    margin-top: 30px;
+    margin-bottom: 30px;
+}
+
+table thead { border-bottom: none; }
+
+table tbody {
+    border-bottom: none;
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+
+.ascii-separator td p {
+    white-space: nowrap;
+    overflow: hidden;
+    color: var(--fg);
+}
+
+.title { display: inline; }
+
+.block-image {
+    max-width: 100%;
+    text-align: center;
+}
+
+.block-image img {
+    max-width: 100%;
+    display: block;
+    margin: 0 auto;
+}
+
+.prefix-type-type {
+    color: var(--purple);
+}
+
+.hide-block {
+    margin-top: 30px;
+    margin-bottom: 20px;
+}
+
+.hide-block > summary.hide-title {
+    cursor: pointer;
+    color: var(--fg);
+    font-weight: normal;
+    overflow-wrap: break-word;
+}
+
+.hide-block > summary.hide-title::before {
+    content: "> ";
+    color: var(--fg);
+    font-weight: normal;
+}
+
+.hide-block[open] > summary.hide-title::before {
+    content: "v ";
+    color: var(--fg);
+    font-weight: normal;
+}
+
+.hide-content {
+    margin-top: 10px;
+    margin-left: 5px;
+    padding-left: 20px;
+    border-left: var(--border-solid);
+}
+
+

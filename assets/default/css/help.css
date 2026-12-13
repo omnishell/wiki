@@ -1,0 +1,79 @@
+/* Help panel. */
+#help-toggle {
+    color: var(--fg);
+    display: flex;
+}
+
+#help-toggle:hover, #help-toggle[aria-expanded="true"] {
+    color: var(--blue2);
+}
+
+.help-modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background-color: rgba(0, 0, 0, 0.85);
+    z-index: 2000;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 15vh;
+}
+
+.help-modal-content {
+    background-color: var(--bg);
+    border: var(--border-solid);
+    padding: 20px;
+    width: 90%;
+    max-width: 600px;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+}
+
+.help-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+}
+
+.help-label {
+    color: var(--fg-code);
+    background-color: var(--bg-code);
+    padding: 8px;
+    margin-top: 10px;
+    white-space: nowrap;
+}
+
+.help-segmented {
+    display: flex;
+    border: var(--border-solid);
+}
+
+.help-segmented [role="radio"] {
+    background: var(--bg);
+    border: none;
+    color: var(--fg);
+    padding: 5px 7px;
+    cursor: pointer;
+    display: flex;
+}
+
+.help-segmented [role="radio"] svg {
+    pointer-events: none;
+}
+
+.help-segmented [role="radio"] + [role="radio"] {
+    border-left: var(--border-solid);
+}
+
+.help-segmented [role="radio"][aria-checked="true"] {
+    background: var(--blue2);
+    color: var(--fg-focus);
+}
+
+.help-segmented [role="radio"]:focus-visible {
+    outline: none;
+}

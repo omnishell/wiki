@@ -1,0 +1,93 @@
+/* SVG diagrams and diagram labels. */
+.diagram-container {
+    padding: 20px 0;
+    width: max-content;
+    max-width: 100%;
+}
+
+.block-diagram-container {
+    display: block;
+    overflow-x: auto;
+    padding: 20px;
+    background: var(--bg-code);
+    border: var(--border-code);
+    margin-top: 20px;
+    margin-bottom: 1em;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+field .block-diagram-container,
+field .diagram-container {
+    display: block;
+    overflow-x: auto;
+    padding: 20px;
+    background: var(--gray3);
+    border: var(--border-code);
+    margin-top: 20px;
+    margin-bottom: 1em;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.block-diagram-container > svg,
+field .diagram-container > svg {
+    margin: 0 auto;
+}
+
+.diagram-container > p,
+.block-diagram-container > p,
+field > div[id^="text-"] .diagram-container > p,
+field > div[id^="text-"] .block-diagram-container > p {
+    display: block;
+    text-align: center;
+    margin-top: 8px;
+}
+
+field .block-diagram-label,
+field .block-diagram-label *,
+field .diagram-label,
+field .diagram-label * {
+    stroke: var(--gray3) !important;
+}
+
+field .block-diagram-bg-stroke,
+field .diagram-bg-stroke {
+    stroke: var(--gray3) !important;
+}
+
+field .block-diagram-label-tex,
+field .diagram-label-tex {
+    background: var(--gray3) !important;
+}
+
+.diagram-node {
+    fill: var(--bg-code);
+    stroke: var(--gray4);
+}
+
+.diagram-text, .diagram-text * {
+    fill: var(--fg) !important;
+    font-family: var(--family-diagram) !important;
+}
+
+.diagram-label, .diagram-label * {
+    paint-order: stroke fill !important;
+    stroke: var(--bg) !important;
+    stroke-width: 4px !important;
+    stroke-linejoin: round !important;
+}
+
+.diagram-path {
+    stroke: var(--gray4) !important;
+}
+
+.diagram-bg-stroke {
+    stroke: var(--bg) !important;
+}
+
+.diagram-marker {
+    fill: var(--gray4) !important;
+}

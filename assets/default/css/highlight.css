@@ -1,0 +1,106 @@
+/* Highlight.js theme and Lemma syntax colours. */
+.hljs {
+    display: block;
+    overflow-x: auto;
+    padding: 20px;
+    background: var(--bg-code);
+    color: var(--fg);
+    border: var(--border-code);
+    margin-top: 20px;
+    padding-top: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.nohighlight {
+    padding-top: 20px;
+    color: var(--fg-code);
+}
+
+.hljs-comment, .hljs-quote { color: var(--gray4); }
+.hljs-keyword, .hljs-selector-tag, .hljs-name { color: var(--blue); }
+.hljs-number, .hljs-string, .hljs-meta .hljs-meta-string, .hljs-literal, .hljs-doctag, .hljs-regexp { color: var(--blue2); }
+.hljs-title, .hljs-title.class_, .hljs-title.function_, .hljs-section { color: var(--brown); }
+.hljs-built_in, .hljs-meta { color: var(--purple); }
+.hljs-attr, .hljs-attribute { color: var(--green); }
+
+.hljs-template-variable, .hljs-template-tag, .hljs-property {
+    color: var(--blue2);
+    font-style: italic;
+}
+
+.hljs-type {
+    color: var(--green);
+    font-style: italic;
+}
+
+.hljs-variable, .hljs-params {
+    color: var(--blue2);
+    font-style: italic;
+}
+
+.hljs-operator {
+    color: var(--purple);
+}
+
+.hljs-punctuation {
+    color: var(--gray4);
+}
+
+.hljs-deletion { color: var(--red); }
+.hljs-addition { color: var(--fg); font-weight: bold; }
+.hljs-strong { font-weight: bold; }
+.hljs-emphasis { font-style: italic; text-decoration: underline; }
+
+.hljs-ln-numbers {
+    text-align: center;
+    color: var(--gray4);
+    border-right: 1px solid var(--gray3);
+    vertical-align: top;
+    padding-right: 5px;
+}
+
+td.hljs-ln-code {
+    white-space: pre !important;
+}
+
+.hljs-ln-code {
+    padding-left: 20px;
+}
+
+/*** HIGHLIGHT FOR LEMMA ***/
+
+/* Lemma custom syntax highlighting */
+.hljs-lemma-relation {
+    color: var(--purple);
+    font-weight: bold;
+}
+
+.hljs-lemma-delimiter,
+.hljs-lemma-attribution {
+    color: var(--brown);
+}
+
+.hljs-lemma-variable {
+    color: var(--fg);
+}
+
+.hljs-lemma-type,
+.hljs-lemma-return-type {
+    color: var(--green);
+    font-style: italic;
+}
+
+.hljs-lemma-function {
+    color: var(--blue);
+    font-weight: bold;
+}
+
+.hljs-lemma-partial-function {
+    color: var(--blue2);
+    font-weight: bold;
+}
+
+.hljs-lemma-call {
+    color: var(--brown);
+}

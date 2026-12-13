@@ -1,0 +1,89 @@
+/* Carousel block. */
+.block-carousel {
+    position: relative;
+    width: 100%;
+}
+
+.carousel-wrapper {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 10px;
+}
+
+.block-carousel-slides {
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    flex-direction: row;
+    gap: 20px;
+}
+
+.block-carousel-slide {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+}
+
+.carousel-btn-prev, .carousel-btn-next {
+    background: transparent;
+    border: none;
+    color: transparent;
+    font-size: 0;
+    width: 40px;
+    height: 40px;
+    cursor: pointer;
+    position: relative;
+    outline: none;
+    flex-shrink: 0;
+}
+
+.carousel-btn-prev::before, .carousel-btn-next::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    width: 16px;
+    height: 16px;
+    border-top: 2px solid var(--fg);
+    border-right: 2px solid var(--fg);
+    transition: border-color 0.3s;
+}
+
+.carousel-btn-prev::before {
+    left: 50%;
+    transform: translate(-30%, -50%) rotate(-135deg);
+}
+
+.carousel-btn-next::before {
+    right: 50%;
+    transform: translate(-70%, -50%) rotate(45deg);
+}
+
+.carousel-btn-prev:hover::before, .carousel-btn-next:hover::before {
+    border-color: var(--blue2);
+}
+
+.carousel-dots {
+    display: flex;
+    gap: 8px;
+    justify-content: center;
+    align-items: center;
+    margin-top: 15px;
+    margin-bottom: 30px;
+    width: 100%;
+}
+
+.carousel-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background-color: var(--gray3);
+    border: none;
+    cursor: pointer;
+    padding: 0;
+    transition: background-color 0.3s;
+}
+
+.carousel-dot:hover, .carousel-dot.active {
+    background-color: var(--blue);
+}

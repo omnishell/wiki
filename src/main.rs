@@ -1997,17 +1997,24 @@ fn compute_dir_stat_fingerprint(dir: &Path) -> String {
 }
 
 fn sync_static_if_needed(cfg: &Config, force: bool) {
-    if !cfg.static_dir.is_dir() {
-        return;
-    }
+    let defaults = bundle::default_static_dir(cfg);
     let out_static = cfg.build_dir.join("_static");
     let hash_file = cfg.cache_dir.join("rust_static.hash");
-    let fp = compute_dir_stat_fingerprint(&cfg.static_dir);
+    let fp = format!(
+        "{}:{}",
+        compute_dir_stat_fingerprint(&cfg.static_dir),
+        compute_dir_stat_fingerprint(&defaults)
+    );
     let old_fp = fs::read_to_string(&hash_file).unwrap_or_default();
     if !force && fp == old_fp.trim() && out_static.is_dir() {
         return;
     }
-    let _ = copy_dir_recursive(&cfg.static_dir, &out_static);
+    if defaults.is_dir() {
+        let _ = copy_dir_recursive_overlay(&defaults, &out_static);
+    }
+    if cfg.static_dir.is_dir() {
+        let _ = copy_dir_recursive_overlay(&cfg.static_dir, &out_static);
+    }
     let _ = fs::write(&hash_file, format!("{}\n", fp));
 }
 
@@ -2128,6 +2135,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             if need_copy {
                 fs::copy(&sp, &dp)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Copies `src` over `dst`, always overwriting existing files. Used for static
+/// assets so project files deterministically win over built-in defaults.
+fn copy_dir_recursive_overlay(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive_overlay(&sp, &dp)?;
+        } else {
+            fs::copy(&sp, &dp)?;
         }
     }
     Ok(())

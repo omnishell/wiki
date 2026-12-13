@@ -1,0 +1,28 @@
+/* Breadcrumb navigation. */
+.breadcrumb-div {
+    margin-top: 30px;
+    border-bottom: var(--border-dashed);
+}
+
+breadcrumb {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 0.9em;
+    padding-bottom: 12px;
+}
+
+breadcrumb a {
+    text-decoration: var(--decoration);
+    color: var(--link);
+}
+
+.breadcrumb-sep {
+    margin: 0 8px;
+    color: var(--gray4);
+}
+
+.breadcrumb-current {
+    text-decoration: none;
+    color: var(--fg); 
+}

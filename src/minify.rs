@@ -1,11 +1,20 @@
-const PRESERVE_TAGS: &[&str] = &["pre", "textarea", "script", "style", "svg", "math", "code"];
+const PRESERVE_TAGS: &[&str] = &[
+    "pre",
+    "plain",
+    "textarea",
+    "script",
+    "style",
+    "svg",
+    "math",
+    "code",
+];
 const RAW_TEXT_TAGS: &[&str] = &["script", "style", "textarea"];
 
 /// Minifies generated HTML without touching whitespace-sensitive content.
 ///
-/// Only whitespace outside `pre`, `code`, `script`, `style`, `textarea`, `svg`
-/// and `math` is collapsed. HTML comments are removed, except for conditional
-/// and SSI comments.
+/// Only whitespace outside `pre`, `plain`, `code`, `script`, `style`,
+/// `textarea`, `svg` and `math` is collapsed. HTML comments are removed,
+/// except for conditional and SSI comments.
 pub fn minify_html(input: &str) -> String {
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -190,6 +199,15 @@ mod tests {
         let html =
             "<pre>\n  a   b\n</pre><code>a   b</code><script>\n if (a < b) { x(); }\n</script>";
         assert_eq!(minify_html(html), html);
+    }
+
+    #[test]
+    fn preserves_plain_block_content() {
+        let html = "<plain style=\"white-space: pre; display: block;\">\n  a   b\n   c\n</plain><div>  x  </div>";
+        assert_eq!(
+            minify_html(html),
+            "<plain style=\"white-space: pre; display: block;\">\n  a   b\n   c\n</plain><div> x </div>"
+        );
     }
 
     #[test]

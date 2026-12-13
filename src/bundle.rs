@@ -60,22 +60,34 @@ fn clean_url(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url).trim()
 }
 
+/// Shared, built-in static assets shipped with the `wiki` tool. Projects
+/// override files by providing the same relative path under their own static
+/// directory.
+pub fn default_static_dir(cfg: &Config) -> PathBuf {
+    cfg.wiki_dir.join("assets").join("default")
+}
+
 fn resolve_static_file(cfg: &Config, url: &str) -> Option<PathBuf> {
     let clean = clean_url(url);
     if clean.is_empty() || is_external_url(clean) {
         return None;
     }
+    let defaults = default_static_dir(cfg);
 
     if let Some(rel) = clean.strip_prefix("/_static/") {
-        let p = cfg.static_dir.join(rel);
-        if p.is_file() {
-            return Some(p);
+        for base in [&cfg.static_dir, &defaults] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     if let Some(rel) = clean.strip_prefix("_static/") {
-        let p = cfg.static_dir.join(rel);
-        if p.is_file() {
-            return Some(p);
+        for base in [&cfg.static_dir, &defaults] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
 
@@ -92,6 +104,7 @@ fn resolve_static_file(cfg: &Config, url: &str) -> Option<PathBuf> {
         &cfg.assets_dir,
         &cfg.wiki_dir,
         &cfg.build_dir,
+        &defaults,
     ] {
         let p = base.join(trimmed);
         if p.is_file() {
@@ -192,11 +205,13 @@ fn bundle_rel_path(cfg: &Config, first: &Path, ext: &str, key: &str) -> PathBuf 
         .and_then(|s| s.to_str())
         .unwrap_or("bundle");
     let filename = format!("{}.{:016x}.bundle.min.{}", stem, hash, ext);
-    if let Ok(rel) = first.strip_prefix(&cfg.static_dir) {
-        return rel
-            .parent()
-            .map(|p| p.join(&filename))
-            .unwrap_or_else(|| PathBuf::from(&filename));
+    for base in [&cfg.static_dir, &default_static_dir(cfg)] {
+        if let Ok(rel) = first.strip_prefix(base) {
+            return rel
+                .parent()
+                .map(|p| p.join(&filename))
+                .unwrap_or_else(|| PathBuf::from(&filename));
+        }
     }
     PathBuf::from("bundles").join(filename)
 }
@@ -315,13 +330,27 @@ fn resolve_css_import(cfg: &Config, base: &Path, spec: &str) -> Option<PathBuf> 
     if clean.starts_with('/') || clean.starts_with("_static/") {
         return resolve_static_file(cfg, clean);
     }
-    let p = base.join(clean);
-    if p.is_file() {
-        return Some(p);
+    let defaults = default_static_dir(cfg);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // A project file always wins, including overrides of assets imported by a
+    // default stylesheet (e.g. project css/blocks.css overriding the default).
+    if let Ok(rel_base) = base.strip_prefix(&defaults) {
+        candidates.push(cfg.static_dir.join(rel_base).join(clean));
+    } else {
+        candidates.push(base.join(clean));
     }
-    let p = cfg.static_dir.join(clean);
-    if p.is_file() {
-        return Some(p);
+    candidates.push(cfg.static_dir.join(clean));
+    candidates.push(base.join(clean));
+    // And a project stylesheet can import files that only exist in the
+    // built-in theme, using the same relative path.
+    if let Ok(rel_base) = base.strip_prefix(&cfg.static_dir) {
+        candidates.push(defaults.join(rel_base).join(clean));
+    }
+    candidates.push(defaults.join(clean));
+    for p in candidates {
+        if p.is_file() {
+            return Some(p);
+        }
     }
     None
 }
@@ -1043,14 +1072,32 @@ fn resolve_js_specifier(cfg: &Config, base: &Path, spec: &str) -> Option<PathBuf
     if clean.starts_with('/') || clean.starts_with("_static/") {
         return resolve_static_file(cfg, clean);
     }
-    let candidates = [
-        base.join(clean),
-        base.join(format!("{}.js", clean)),
-        base.join(clean).join("index.js"),
-    ];
-    for p in candidates {
-        if p.is_file() {
-            return Some(p);
+    let defaults = default_static_dir(cfg);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    // A project file always wins, including overrides of modules imported by a
+    // default script (e.g. project js/search.js overriding the default).
+    if let Ok(rel_base) = base.strip_prefix(&defaults) {
+        roots.push(cfg.static_dir.join(rel_base));
+    } else {
+        roots.push(base.to_path_buf());
+    }
+    roots.push(base.to_path_buf());
+    // And a project script can import modules that only exist in the built-in
+    // theme, using the same relative path.
+    if let Ok(rel_base) = base.strip_prefix(&cfg.static_dir) {
+        roots.push(defaults.join(rel_base));
+    }
+    roots.push(defaults);
+    roots.dedup();
+    for root in roots {
+        for p in [
+            root.join(clean),
+            root.join(format!("{}.js", clean)),
+            root.join(clean).join("index.js"),
+        ] {
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     None

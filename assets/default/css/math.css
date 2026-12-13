@@ -1,0 +1,60 @@
+/* LaTeX and math rendering. */
+math {
+    font-family: var(--family-base);
+    color: var(--fg);
+    text-rendering: auto;
+    background-color: var(--bg-code);
+    border: var(--border-code);
+}
+
+math[display="block"] {
+    display: block;
+    text-align: left;
+    padding: 20px;
+    font-size: 1.12em;
+    margin-top: 20px;
+    overflow-x: auto;
+}
+
+math[display="inline"] {
+    display: inline;
+    font-size: 1em;
+    text-align: center;
+    padding-top: 1px;
+    padding-bottom: 1px;
+    padding-left: 4px;
+    padding-right: 4px;
+}
+
+.latex {
+    padding: 12px 8px;
+    overflow-x: auto;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+br:has(+ .latex),
+br:has(+ br + .latex),
+br:has(+ blockquote),
+br:has(+ br + blockquote) {
+    display: none;
+}
+
+.latex svg {
+    display: block;
+    margin: -4pt auto;
+    zoom: 0.85;
+    max-width: 100%;
+    height: auto;
+}
+
+.latex-inline {
+    zoom: 0.85;
+    line-height: 0;
+}
+
+.latex-inline svg {
+    max-width: 100%;
+    margin: -4pt;
+    vertical-align: 4pt;
+}

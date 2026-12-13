@@ -1,0 +1,20 @@
+/* Page tags and author metadata. */
+tags { display: block; margin-bottom: 1em; }
+
+.tags-prefix {
+    color: var(--blue2);
+    font-weight: normal;
+    margin-right: 0;
+}
+
+author {
+    display: block;
+}
+
+author:not(:has(+ tags)) { margin-bottom: 1em; }
+
+.author-prefix {
+    color: var(--blue2);
+    font-weight: normal;
+    margin-right: 0;
+}

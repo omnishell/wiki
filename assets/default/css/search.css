@@ -1,0 +1,109 @@
+/* Search popup, inline search and search results. */
+.search-div {
+    display: flex;
+    flex-direction: flex-end;
+}
+
+.search-container {
+    margin-left: auto;
+    position: relative;
+}
+
+.search-modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background-color: rgba(0, 0, 0, 0.85);
+    z-index: 2000;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 15vh;
+}
+
+.search-modal-content {
+    background-color: var(--bg);
+    border: var(--border-solid);
+    padding: 20px;
+    width: 90%;
+    max-width: 600px;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+}
+
+#search-input {
+    width: 100%;
+    background-color: var(--bg);
+    color: var(--fg);
+    border: none;
+    border-bottom: var(--border-solid);
+    padding: 10px;
+    font-size: 18px;
+    outline: none;
+    margin-bottom: 10px;
+    box-sizing: border-box;
+}
+
+#search-input:focus {
+    outline: none;
+}
+
+#search-page-input {
+    background-color: var(--bg);
+    color: var(--fg);
+    border-top: none;
+    border-left: none;
+    border-right: none;
+    border-bottom: var(--border-solid);
+    padding: 6px 12px;
+    font-size: 16px;
+    width: 300px;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+#search-page-input:focus {
+    outline: none;
+}
+
+#search-results {
+    display: none;
+    position: absolute;
+    right: 0;
+    background-color: var(--bg);
+    width: 325px;
+    max-width: 90vw;
+    max-height: 500px;
+    overflow-y: auto;
+    z-index: 1000;
+    border: var(--border-solid);
+}
+
+#search-results.search-popup {
+    position: static;
+    width: 100%;
+    max-width: 100%;
+    border: none;
+    max-height: 50vh;
+    overflow-y: auto;
+}
+
+.search-result {
+    padding: 0.5rem;
+    border: none;
+}
+
+.search-result-kind {
+    color: var(--blue2);
+}
+
+.search-result.selected {
+    background-color: var(--bg-focus);
+}
+
+.search-result.selected * {
+    color: var(--fg-focus) !important;
+}
