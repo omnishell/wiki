@@ -450,12 +450,116 @@ Blocks use `{{ block.<type> }}` to open and `{{ block.end }}` to close. Fields a
    - `{{ block.tex }} ... {{ block.end }}` renders LaTeX to SVG.
    - `{{ block.plain }} ... {{ block.end }}` emits raw content with preserved whitespace.
    - `{{ block.pre }} ... {{ block.end }}` emits escaped preformatted content.
-7. **Other Built-in Blocks**:
+7. **Form Block (`form`)**:
+   ```wiki
+   {{ block.form }}
+   :: id: contato
+   :: class: contact
+   :: form_class: contact-form
+   :: field_class: contact-field
+   :: actions_class: contact-actions
+   :: status_class: contact-status
+   :: note_class: contact-note
+   :: honeypot_class: contact-honeypot
+   :: action: https://example.com/contato
+   :: method: post
+   :: handler: contact
+   :: field: nome
+   :: field: email
+   :: honeypot: site
+   :: note: Os campos são obrigatórios.
+   :: note_id: contato-privacidade
+
+      {{ block.field }}
+      :: __id__: nome
+      :: type: text
+      :: label: nome
+      :: autocomplete: name
+      :: maxlength: 80
+      :: required: true
+      {{ block.end }}
+
+      {{ block.field }}
+      :: __id__: email
+      :: type: email
+      :: label: e-mail
+      :: autocomplete: email
+      :: inputmode: email
+      :: maxlength: 160
+      :: required: true
+      {{ block.end }}
+
+      {{ block.field }}
+      :: __id__: assunto
+      :: type: select
+      :: label: assunto
+      :: placeholder: selecione
+      :: option: sugestão
+      :: option: feedback
+      :: option: crítica
+      :: option: outro
+      :: required: true
+      {{ block.end }}
+
+      {{ block.submit }}
+      :: __id__: contato-submit
+      :: label: enviar
+      {{ block.end }}
+   {{ block.end }}
+   ```
+   `:: field:` lines list the nested `block.field` IDs in render order. Each `block.field` defines one control; its `__id__` is the ID referenced by the form. A `block.submit` block customizes the submit button. `handler: contact` adds the `data-contact-form`, `data-contact-submit`, and `data-contact-status` hooks.
+
+   Form fields:
+
+   | Field | Required | Description | Rules |
+   | :--- | :--- | :--- | :--- |
+   | `id` | no | Wrapper element ID. | Also used as the default prefix for field IDs; defaults to `form`. |
+   | `class` / `wrapper_class` | no | Wrapper element class. | Defaults to `block-form`. |
+   | `form_class` | no | `<form>` class. | Defaults to `block-form-form`. |
+   | `field_class` | no | Default class for every field wrapper. | Defaults to `block-form-field`; a field may override it. |
+   | `actions_class` | no | Class for the submit/status area. | Defaults to `block-form-actions`. |
+   | `status_class` | no | Class for the status paragraph. | Defaults to `block-form-status`. |
+   | `note_class` | no | Class for the note paragraph. | Defaults to `block-form-note`. |
+   | `honeypot_class` | no | Class for the honeypot wrapper. | Defaults to `block-form-honeypot`. |
+   | `action` | no | Form submission URL. | When omitted, the `action` attribute is not emitted. |
+   | `method` | no | HTTP method. | Defaults to `post`. |
+   | `note` | no | Text rendered below the form. | Escaped as HTML; may continue on following lines. |
+   | `note_id` | no | ID for the note paragraph. | Omitted when empty. |
+   | `handler` | no | Enables a built-in JavaScript integration. | `contact` adds `data-contact-form`, `data-contact-submit`, and `data-contact-status` hooks. |
+   | `field` | yes | ID of a nested `block.field` to render. | Repeat in the desired order; the matching field must have the same `__id__`. |
+   | `honeypot` | no | Hidden anti-spam field name. | Repeat one line per field; rendered with `tabindex="-1"` and `autocomplete="off"`. |
+   | `submit` | no | Fallback submit button label. | Used when no `block.submit` supplies a label; defaults to `enviar`. |
+
+   Field block properties (`{{ block.field }}`):
+
+   | Property | Required | Description | Rules |
+   | :--- | :--- | :--- | :--- |
+   | `__id__` | yes | Field identifier referenced by `:: field:`. | Also the default control `name`. |
+   | `name` | no | Control name sent with the form. | Defaults to `__id__`; an empty name skips the field. |
+   | `type` | no | Input type, `textarea` for a multi-line control, or `select` for a choice list. | Defaults to `text`; `hidden` fields are emitted without a label or wrapper. |
+   | `label` | no | Visible label. | Defaults to `name`; an empty label omits the `<label>`. Required fields get an asterisk marker. |
+   | `id` | no | Control ID. | Defaults to `<form-id>-<name>`. |
+   | `field_class` / `class` | no | Field wrapper class. | Overrides the form's `field_class`. |
+   | `required` | no | Marks the control as required. | `true` or a bare field enables it; `false`/`0` disables it. |
+   | `value` | no | Initial value. | Rendered as the `value` attribute, the textarea content, or the selected `option`. |
+   | `option` | no | A `<select>` choice. | Repeat one line per choice; `option: <value>|<label>` sets a distinct label. Only used by `select` fields. |
+   | `autocomplete`, `inputmode`, `placeholder`, `pattern` | no | Standard HTML attributes. | Emitted only when provided; on `select`, `placeholder` becomes the first (empty) option. |
+   | `min`, `max`, `step`, `minlength`, `maxlength`, `rows`, `cols` | no | Numeric, length, and size limits. | Emitted only when provided. |
+
+   Submit block properties (`{{ block.submit }}`):
+
+   | Property | Required | Description | Rules |
+   | :--- | :--- | :--- | :--- |
+   | `__id__` | no | Block identifier. | Used for block identification and indexing. |
+   | `label` / `text` | no | Submit button label. | Defaults to the form's `submit` value, then `enviar`. |
+   | `id` | no | Submit button ID. | Omitted when empty. |
+   | `class` | no | Submit button class. | Omitted when empty. |
+8. **Other Built-in Blocks**:
    - `hide` — collapsible `<details>` content with `:: title:` and `:: hide:` fields.
    - `row`, `carousel`, `card`, `buttons`, `text`, `image`, `grid` — layout/content containers that can hold nested blocks.
    - `blockquote` — wraps raw lines in `<blockquote>`.
    - `comment` — discarded content; `globals` — page metadata (see above).
-8. **Custom Blocks**: Register a block name with `wiki block new|set <name> -c <css_class>`; `{{ block.<name> }} ... {{ block.end }}` wraps its contents in `<div class="<css_class>">`.
+9. **Custom Blocks**: Register a block name with `wiki block new|set <name> -c <css_class>`; `{{ block.<name> }} ... {{ block.end }}` wraps its contents in `<div class="<css_class>">`.
 
 ### Dynamic Listings & Counters (`list.*` & `count.*`)
 

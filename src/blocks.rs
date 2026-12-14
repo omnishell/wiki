@@ -16,6 +16,9 @@ pub fn dispatch_block(state: &mut RenderState, bname: &str, buffer: &[String]) -
     match bname {
         "def" => render_block_core(state, "def", buffer),
         "table" => render_block_table(state, buffer),
+        "form" => render_block_form(state, buffer),
+        "field" => render_block_field(state, buffer),
+        "submit" => render_block_submit(state, buffer),
         "diagram" => render_diagram(state, buffer, false, ""),
         "hide" => render_block_hide(state, buffer),
         "row" => render_block_row(state, buffer),
@@ -1223,6 +1226,471 @@ pub fn render_block_hide(state: &mut RenderState, buffer: &[String]) -> String {
         "<details class=\"hide-block\"{}>\n<summary class=\"hide-title\">{}</summary>\n<div class=\"hide-content\">\n{}\n</div>\n</details>\n",
         style_attr, h_title, h_hide
     )
+}
+
+fn parse_form_props(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            out.push((
+                k.trim().to_ascii_lowercase(),
+                v.trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string(),
+            ));
+        } else {
+            out.push((part.to_ascii_lowercase(), "true".to_string()));
+        }
+    }
+    out
+}
+
+fn form_prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    props
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn class_attr(class: &str) -> String {
+    if class.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" class=\"{}\"", html_escape(class))
+    }
+}
+
+struct FormChild {
+    kind: String,
+    id: String,
+    props: Vec<(String, String)>,
+}
+
+fn collect_block_props(buffer: &[String]) -> Vec<(String, String)> {
+    let mut props: Vec<(String, String)> = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_val = String::new();
+
+    for line in buffer {
+        let mut matched = false;
+        let l_trim = line.trim_start();
+        if let Some(after_col) = l_trim.strip_prefix("::") {
+            let after_col = after_col.trim_start();
+            if let Some((key, value)) = after_col.split_once(':') {
+                let key = key.trim();
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    if let Some(k) = current_key.take() {
+                        props.push((k, current_val.trim().to_string()));
+                    }
+                    current_key = Some(key.to_string());
+                    current_val = value.trim().to_string();
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            if current_key.is_some() {
+                current_val.push('\n');
+                current_val.push_str(line);
+            }
+        }
+    }
+    if let Some(k) = current_key.take() {
+        props.push((k, current_val.trim().to_string()));
+    }
+    props
+}
+
+fn collect_form_parts(buffer: &[String]) -> (Vec<(String, String)>, Vec<FormChild>) {
+    let mut props: Vec<(String, String)> = Vec::new();
+    let mut children: Vec<FormChild> = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_val = String::new();
+
+    let mut in_child = false;
+    let mut child_kind = String::new();
+    let mut child_indent = String::new();
+    let mut child_buffer: Vec<String> = Vec::new();
+
+    for line in buffer {
+        if in_child {
+            if let Some((ind, btype)) = parse_open_block_line(line) {
+                if btype == "end" && ind == child_indent {
+                    let child_props = collect_block_props(&child_buffer);
+                    let child_id = form_prop(&child_props, "__id__")
+                        .unwrap_or("")
+                        .to_string();
+                    children.push(FormChild {
+                        kind: child_kind.clone(),
+                        id: child_id,
+                        props: child_props,
+                    });
+                    in_child = false;
+                    continue;
+                }
+            }
+            child_buffer.push(line.clone());
+            continue;
+        }
+
+        if let Some((ind, btype)) = parse_open_block_line(line) {
+            if btype != "end" {
+                if let Some(k) = current_key.take() {
+                    props.push((k, current_val.trim().to_string()));
+                    current_val.clear();
+                }
+                in_child = true;
+                child_kind = btype.to_string();
+                child_indent = ind.to_string();
+                child_buffer.clear();
+                continue;
+            }
+        }
+
+        let mut matched = false;
+        let l_trim = line.trim_start();
+        if let Some(after_col) = l_trim.strip_prefix("::") {
+            let after_col = after_col.trim_start();
+            if let Some((key, value)) = after_col.split_once(':') {
+                let key = key.trim();
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    if let Some(k) = current_key.take() {
+                        props.push((k, current_val.trim().to_string()));
+                    }
+                    current_key = Some(key.to_string());
+                    current_val = value.trim().to_string();
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            if current_key.is_some() {
+                current_val.push('\n');
+                current_val.push_str(line);
+            }
+        }
+    }
+    if let Some(k) = current_key.take() {
+        props.push((k, current_val.trim().to_string()));
+    }
+    (props, children)
+}
+
+fn render_form_field(
+    form_id: &str,
+    default_class: &str,
+    props: &[(String, String)],
+) -> String {
+    let Some(name) = form_prop(props, "name").or_else(|| form_prop(props, "__id__")) else {
+        return String::new();
+    };
+    if name.is_empty() {
+        return String::new();
+    }
+    let kind = form_prop(props, "type").unwrap_or("text");
+    let label = form_prop(props, "label").unwrap_or(name);
+    let field_id = form_prop(props, "id")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}-{}", form_id, name));
+    let field_class = form_prop(props, "field_class")
+        .or_else(|| form_prop(props, "class"))
+        .unwrap_or(default_class);
+    let required = form_prop(props, "required")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0"))
+        .unwrap_or(false);
+    let required_attr = if required { " required" } else { "" };
+    let value = form_prop(props, "value").unwrap_or("");
+
+    let mut attrs = String::new();
+    for key in [
+        "autocomplete",
+        "inputmode",
+        "placeholder",
+        "pattern",
+        "min",
+        "max",
+        "step",
+        "minlength",
+        "maxlength",
+        "rows",
+        "cols",
+    ] {
+        if let Some(value) = form_prop(props, key) {
+            attrs.push_str(&format!(" {}=\"{}\"", key, html_escape(value)));
+        }
+    }
+
+    if kind.eq_ignore_ascii_case("hidden") {
+        return format!(
+            "<input id=\"{}\" name=\"{}\" type=\"hidden\" value=\"{}\">\n",
+            html_escape(&field_id),
+            html_escape(name),
+            html_escape(value)
+        );
+    }
+
+    let mut html = String::new();
+    html.push_str(&format!("<div{}>\n", class_attr(field_class)));
+    if !label.is_empty() {
+        let required_marker = if required {
+            " <span class=\"block-form-required\" aria-hidden=\"true\">*</span>"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            "<label for=\"{}\">{}{}</label>\n",
+            html_escape(&field_id),
+            html_escape(label),
+            required_marker
+        ));
+    }
+    if kind.eq_ignore_ascii_case("select") {
+        let mut select_attrs = String::new();
+        if let Some(value) = form_prop(props, "autocomplete") {
+            select_attrs.push_str(&format!(" autocomplete=\"{}\"", html_escape(value)));
+        }
+        html.push_str(&format!(
+            "<select id=\"{}\" name=\"{}\"{}{}>\n",
+            html_escape(&field_id),
+            html_escape(name),
+            select_attrs,
+            required_attr
+        ));
+        if let Some(placeholder) = form_prop(props, "placeholder").filter(|v| !v.is_empty()) {
+            let disabled_attr = if required { " disabled" } else { "" };
+            html.push_str(&format!(
+                "<option value=\"\"{} selected>{}</option>\n",
+                disabled_attr,
+                html_escape(placeholder)
+            ));
+        }
+        for (_, raw) in props.iter().filter(|(k, _)| k == "option") {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let (option_value, option_label) = match raw.split_once('|') {
+                Some((value, label)) => (value.trim(), label.trim()),
+                None => (raw, raw),
+            };
+            let selected_attr = if !value.is_empty() && value == option_value {
+                " selected"
+            } else {
+                ""
+            };
+            html.push_str(&format!(
+                "<option value=\"{}\"{}>{}</option>\n",
+                html_escape(option_value),
+                selected_attr,
+                html_escape(option_label)
+            ));
+        }
+        html.push_str("</select>\n");
+    } else if kind.eq_ignore_ascii_case("textarea") {
+        html.push_str(&format!(
+            "<textarea id=\"{}\" name=\"{}\"{}{}>{}</textarea>\n",
+            html_escape(&field_id),
+            html_escape(name),
+            attrs,
+            required_attr,
+            html_escape(value)
+        ));
+    } else {
+        let value_attr = if value.is_empty() {
+            String::new()
+        } else {
+            format!(" value=\"{}\"", html_escape(value))
+        };
+        html.push_str(&format!(
+            "<input id=\"{}\" name=\"{}\" type=\"{}\"{}{}{}>\n",
+            html_escape(&field_id),
+            html_escape(name),
+            html_escape(kind),
+            attrs,
+            value_attr,
+            required_attr
+        ));
+    }
+    html.push_str("</div>\n");
+    html
+}
+
+pub fn render_block_field(_state: &mut RenderState, buffer: &[String]) -> String {
+    if buffer.is_empty() {
+        return String::new();
+    }
+    let props = collect_block_props(buffer);
+    render_form_field("form", "block-form-field", &props)
+}
+
+pub fn render_block_submit(_state: &mut RenderState, buffer: &[String]) -> String {
+    if buffer.is_empty() {
+        return String::new();
+    }
+    let props = collect_block_props(buffer);
+    let label = form_prop(&props, "label")
+        .or_else(|| form_prop(&props, "text"))
+        .unwrap_or("enviar");
+    let id_attr = form_prop(&props, "id")
+        .map(|v| format!(" id=\"{}\"", html_escape(v)))
+        .unwrap_or_default();
+    let class_attr_value = form_prop(&props, "class")
+        .map(|v| format!(" class=\"{}\"", html_escape(v)))
+        .unwrap_or_default();
+    format!(
+        "<button type=\"submit\"{}{}>{}</button>\n",
+        id_attr,
+        class_attr_value,
+        html_escape(label)
+    )
+}
+
+pub fn render_block_form(_state: &mut RenderState, buffer: &[String]) -> String {
+    if buffer.is_empty() {
+        return String::new();
+    }
+
+    let (props, children) = collect_form_parts(buffer);
+    let prop = |key: &str| form_prop(&props, key);
+
+    let id = prop("id").unwrap_or("");
+    let wrapper_class = prop("class")
+        .or_else(|| prop("wrapper_class"))
+        .unwrap_or("block-form");
+    let form_class = prop("form_class").unwrap_or("block-form-form");
+    let field_class = prop("field_class").unwrap_or("block-form-field");
+    let actions_class = prop("actions_class").unwrap_or("block-form-actions");
+    let status_class = prop("status_class").unwrap_or("block-form-status");
+    let note_class = prop("note_class").unwrap_or("block-form-note");
+    let honeypot_class = prop("honeypot_class").unwrap_or("block-form-honeypot");
+    let action = prop("action").unwrap_or("");
+    let method = prop("method").unwrap_or("post");
+    let note = prop("note").unwrap_or("");
+    let note_id = prop("note_id").unwrap_or("");
+    let is_contact = prop("handler")
+        .map(|v| v.eq_ignore_ascii_case("contact"))
+        .unwrap_or(false);
+
+    let field_prefix = if id.is_empty() { "form" } else { id };
+    let id_attr = if id.is_empty() {
+        String::new()
+    } else {
+        format!(" id=\"{}\"", html_escape(id))
+    };
+    let action_attr = if action.is_empty() {
+        String::new()
+    } else {
+        format!(" action=\"{}\"", html_escape(action))
+    };
+    let data_attr = if is_contact { " data-contact-form" } else { "" };
+
+    let submit_child = children.iter().find(|c| c.kind == "submit");
+    let submit_label = submit_child
+        .and_then(|c| form_prop(&c.props, "label").or_else(|| form_prop(&c.props, "text")))
+        .or_else(|| prop("submit"))
+        .unwrap_or("enviar");
+    let submit_id_attr = submit_child
+        .and_then(|c| form_prop(&c.props, "id"))
+        .map(|v| format!(" id=\"{}\"", html_escape(v)))
+        .unwrap_or_default();
+    let submit_class_attr = submit_child
+        .and_then(|c| form_prop(&c.props, "class"))
+        .map(|v| format!(" class=\"{}\"", html_escape(v)))
+        .unwrap_or_default();
+
+    let mut html = format!(
+        "<div{}{}>\n<form{}{} method=\"{}\"{}>\n",
+        id_attr,
+        class_attr(wrapper_class),
+        class_attr(form_class),
+        action_attr,
+        html_escape(method),
+        data_attr
+    );
+
+    for field in props.iter().filter(|(k, _)| k == "field") {
+        let reference = strip_quotes(field.1.trim()).trim();
+        if reference.is_empty() {
+            continue;
+        }
+        if let Some(child) = children
+            .iter()
+            .find(|c| c.kind == "field" && c.id == reference)
+        {
+            html.push_str(&render_form_field(field_prefix, field_class, &child.props));
+        } else if reference.contains('=') || reference.contains(',') {
+            let fprops = parse_form_props(reference);
+            html.push_str(&render_form_field(field_prefix, field_class, &fprops));
+        }
+    }
+
+    for honeypot in props.iter().filter(|(k, _)| k == "honeypot") {
+        let name = honeypot.1.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let field_id = format!("{}-{}", field_prefix, name);
+        html.push_str(&format!(
+            "<div{} aria-hidden=\"true\">\n",
+            class_attr(honeypot_class)
+        ));
+        html.push_str(&format!(
+            "<label for=\"{}\">{}</label>\n",
+            html_escape(&field_id),
+            html_escape(name)
+        ));
+        html.push_str(&format!(
+            "<input id=\"{}\" name=\"{}\" type=\"text\" tabindex=\"-1\" autocomplete=\"off\">\n",
+            html_escape(&field_id),
+            html_escape(name)
+        ));
+        html.push_str("</div>\n");
+    }
+
+    let submit_data = if is_contact { " data-contact-submit" } else { "" };
+    let status_data = if is_contact { " data-contact-status" } else { "" };
+    html.push_str(&format!("<div{}>\n", class_attr(actions_class)));
+    html.push_str(&format!(
+        "<button type=\"submit\"{}{}{}>{}</button>\n",
+        submit_id_attr,
+        submit_class_attr,
+        submit_data,
+        html_escape(submit_label)
+    ));
+    html.push_str(&format!(
+        "<p{} role=\"status\" aria-live=\"polite\"{}></p>\n",
+        class_attr(status_class),
+        status_data
+    ));
+    html.push_str("</div>\n</form>\n");
+
+    if !note.is_empty() {
+        let note_id_attr = if note_id.is_empty() {
+            String::new()
+        } else {
+            format!(" id=\"{}\"", html_escape(note_id))
+        };
+        html.push_str(&format!(
+            "<p{}{}>{}</p>\n",
+            class_attr(note_class),
+            note_id_attr,
+            html_escape(note)
+        ));
+    }
+    html.push_str("</div>\n");
+    html
 }
 
 pub fn render_block_buttons(_state: &mut RenderState, buffer: &[String]) -> String {
