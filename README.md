@@ -242,7 +242,10 @@ wiki deploy mywiki --target local -d dist
 
 `wiki deploy` uploads only new or changed files (a content manifest in the
 cache directory tracks checksums) and deletes files that no longer exist in the
-output tree. Credentials are read from the environment:
+output tree. Sends and deletes run concurrently (`-j/--jobs` sets the worker
+count, defaulting to the CPU count; `WIKI_DEPLOY_JOBS` overrides it), which
+keeps large sites from waiting on one file at a time. Credentials are read from
+the environment:
 
 - **S3**: `WIKI_S3_ACCESS_ID` / `WIKI_S3_ACCESS_SECRET`, falling back to
   `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, then `MGC_OS_ACCESS_ID` /

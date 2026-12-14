@@ -1168,6 +1168,7 @@ EOF
             --target "$target"
             --dist "$BUILDDIR"
             --config "$cfg_tmp"
+            --jobs "$max_jobs"
         )
         WIKI_CACHE_DIR="$cache_dir" "$builder_bin" deploy "${deploy_args[@]}"
         local rc=$?

@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A registered publishing target.
@@ -504,11 +505,12 @@ fn deploy(wiki: &str, target_name: &str, dist_override: &str) -> ! {
         ));
     }
 
+    let jobs = transfer_jobs();
     let ok = match target.kind.as_str() {
-        "local" => deploy_local(&dist_dir, &target),
+        "local" => deploy_local(&dist_dir, &target, jobs),
         "rsync" => deploy_rsync(&dist_dir, &target),
-        "s3" => deploy_s3(&dist_dir, &target),
-        "ftp" | "ftps" => deploy_ftp(&dist_dir, &target),
+        "s3" => deploy_s3(&dist_dir, &target, jobs),
+        "ftp" | "ftps" => deploy_ftp(&dist_dir, &target, jobs),
         other => fail(&format!(
             "wiki:error: unknown target type '{}' (supported: local, rsync, s3, ftp, ftps).",
             other
@@ -629,6 +631,57 @@ fn collect_files(dist: &Path, target: &Target) -> Vec<(String, PathBuf)> {
             }
         })
         .collect()
+}
+
+/// Number of files transferred concurrently. `WIKI_DEPLOY_JOBS` wins, then a
+/// `-j/--jobs` argument, and finally the CPU count (matching the builder's
+/// default).
+fn transfer_jobs() -> usize {
+    env::var("WIKI_DEPLOY_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| find_arg_val("--jobs").and_then(|v| v.trim().parse().ok()))
+        .or_else(|| find_arg_val("-j").and_then(|v| v.trim().parse().ok()))
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+}
+
+/// Runs `f` over `items` on `jobs` scoped worker threads, returning every
+/// result (in completion order). Workers pull from a shared iterator so a slow
+/// transfer does not hold up the rest of the queue.
+fn parallel_map<T, R, F>(items: &[T], jobs: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let jobs = jobs.max(1).min(items.len());
+    let queue = Mutex::new(items.iter());
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            let queue = &queue;
+            let results = &results;
+            let f = &f;
+            s.spawn(move || loop {
+                let next = {
+                    let mut q = queue.lock().unwrap();
+                    q.next()
+                };
+                let Some(item) = next else { break };
+                let value = f(item);
+                results.lock().unwrap().push(value);
+            });
+        }
+    });
+    results.into_inner().unwrap()
 }
 
 fn content_type(path: &Path) -> &'static str {
@@ -797,7 +850,7 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
 // local
 // ---------------------------------------------------------------------------
 
-fn deploy_local(dist: &Path, target: &Target) -> bool {
+fn deploy_local(dist: &Path, target: &Target, jobs: usize) -> bool {
     let dest_root = PathBuf::from(target.get("path")).join(target.prefix());
     if let Err(err) = fs::create_dir_all(&dest_root) {
         eprintln!(
@@ -814,6 +867,9 @@ fn deploy_local(dist: &Path, target: &Target) -> bool {
     let mut skipped = 0;
     let mut failed = 0;
 
+    // Decide what needs copying first, then copy the pending files in
+    // parallel instead of one blocking fs::copy at a time.
+    let mut pending: Vec<(String, PathBuf, String)> = Vec::new();
     for (rel, src) in &files {
         current.insert(rel.clone());
         let sum = file_sum(src);
@@ -822,28 +878,59 @@ fn deploy_local(dist: &Path, target: &Target) -> bool {
             skipped += 1;
             continue;
         }
+        pending.push((rel.clone(), src.clone(), sum));
+    }
+
+    let outcomes = parallel_map(&pending, jobs, |(rel, src, sum)| {
+        let dest = dest_root.join(rel);
         if let Some(parent) = dest.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Err(err) = fs::copy(src, &dest) {
-            eprintln!("wiki:error: failed to copy {}: {}", rel, err);
-            failed += 1;
-            continue;
+        match fs::copy(src, &dest) {
+            Ok(_) => {
+                println!("sending {}", rel);
+                (rel.clone(), sum.clone(), true)
+            }
+            Err(err) => {
+                eprintln!("wiki:error: failed to copy {}: {}", rel, err);
+                (rel.clone(), sum.clone(), false)
+            }
         }
-        manifest.record(rel, &sum);
-        uploaded += 1;
-        println!("sending {}", rel);
+    });
+    for (rel, sum, ok) in outcomes {
+        if ok {
+            manifest.record(&rel, &sum);
+            uploaded += 1;
+        } else {
+            failed += 1;
+        }
     }
 
     let mut removed = 0;
-    for rel in manifest.stale(&current) {
+    let stale = manifest.stale(&current);
+    let outcomes = parallel_map(&stale, jobs, |rel| {
         println!("deleting {} from remote", rel);
-        let path = dest_root.join(&rel);
-        if path.is_file() {
-            let _ = fs::remove_file(&path);
+        let path = dest_root.join(rel);
+        let ok = if path.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("wiki:error: failed to delete {}: {}", rel, err);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        (rel.clone(), ok)
+    });
+    for (rel, ok) in outcomes {
+        if ok {
+            manifest.forget(&rel);
+            removed += 1;
+        } else {
+            failed += 1;
         }
-        manifest.forget(&rel);
-        removed += 1;
     }
     manifest.save();
     eprintln!(
@@ -1013,7 +1100,7 @@ fn s3_url(target: &Target, rel: &str) -> String {
     )
 }
 
-fn deploy_s3(dist: &Path, target: &Target) -> bool {
+fn deploy_s3(dist: &Path, target: &Target, jobs: usize) -> bool {
     let Some((access, secret)) = s3_credentials(target) else {
         return false;
     };
@@ -1030,6 +1117,9 @@ fn deploy_s3(dist: &Path, target: &Target) -> bool {
     let mut removed = 0;
     let mut failed = 0;
 
+    // Build the upload queue up front, then let several curl processes run at
+    // once instead of waiting for one request per file.
+    let mut pending: Vec<(String, PathBuf, String)> = Vec::new();
     for (rel, src) in &files {
         current.insert(rel.clone());
         let sum = file_sum(src);
@@ -1037,6 +1127,10 @@ fn deploy_s3(dist: &Path, target: &Target) -> bool {
             skipped += 1;
             continue;
         }
+        pending.push((rel.clone(), src.clone(), sum));
+    }
+
+    let outcomes = parallel_map(&pending, jobs, |(rel, src, sum)| {
         let ctype = content_type(src);
         println!("sending {} (Content-Type: {})", rel, ctype);
         let mut cmd = curl_common();
@@ -1053,23 +1147,30 @@ fn deploy_s3(dist: &Path, target: &Target) -> bool {
         cmd.arg("-H")
             .arg(format!("Cache-Control: {}", cache_control));
         cmd.arg("-T").arg(src).arg(s3_url(target, rel));
-        match run_curl(cmd) {
-            Ok(true) => {
-                manifest.record(rel, &sum);
-                uploaded += 1;
-            }
+        let ok = match run_curl(cmd) {
+            Ok(true) => true,
             Ok(false) => {
                 eprintln!("wiki:error: failed to upload {}", rel);
-                failed += 1;
+                false
             }
             Err(err) => {
                 eprintln!("wiki:error: failed to upload {}: {}", rel, err);
-                failed += 1;
+                false
             }
+        };
+        (rel.clone(), sum.clone(), ok)
+    });
+    for (rel, sum, ok) in outcomes {
+        if ok {
+            manifest.record(&rel, &sum);
+            uploaded += 1;
+        } else {
+            failed += 1;
         }
     }
 
-    for rel in manifest.stale(&current) {
+    let stale = manifest.stale(&current);
+    let outcomes = parallel_map(&stale, jobs, |rel| {
         println!("deleting {} from remote", rel);
         let mut cmd = curl_common();
         cmd.arg("--user")
@@ -1078,14 +1179,26 @@ fn deploy_s3(dist: &Path, target: &Target) -> bool {
             .arg(format!("aws:amz:{}:s3", region))
             .arg("-X")
             .arg("DELETE")
-            .arg(s3_url(target, &rel));
-        match run_curl(cmd) {
-            Ok(true) => {
-                manifest.forget(&rel);
-                removed += 1;
+            .arg(s3_url(target, rel));
+        let ok = match run_curl(cmd) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("wiki:error: failed to delete {}", rel);
+                false
             }
-            Ok(false) => eprintln!("wiki:error: failed to delete {}", rel),
-            Err(err) => eprintln!("wiki:error: failed to delete {}: {}", rel, err),
+            Err(err) => {
+                eprintln!("wiki:error: failed to delete {}: {}", rel, err);
+                false
+            }
+        };
+        (rel.clone(), ok)
+    });
+    for (rel, ok) in outcomes {
+        if ok {
+            manifest.forget(&rel);
+            removed += 1;
+        } else {
+            failed += 1;
         }
     }
     manifest.save();
@@ -1141,7 +1254,7 @@ fn ftp_remote_dir(target: &Target) -> String {
     .join("/")
 }
 
-fn deploy_ftp(dist: &Path, target: &Target) -> bool {
+fn deploy_ftp(dist: &Path, target: &Target, jobs: usize) -> bool {
     let (user, pass) = ftp_credentials(target);
     let remote_dir = ftp_remote_dir(target);
     let mut manifest = Manifest::load(target);
@@ -1152,6 +1265,7 @@ fn deploy_ftp(dist: &Path, target: &Target) -> bool {
     let mut removed = 0;
     let mut failed = 0;
 
+    let mut pending: Vec<(String, PathBuf, String)> = Vec::new();
     for (rel, src) in &files {
         current.insert(rel.clone());
         let sum = file_sum(src);
@@ -1159,6 +1273,10 @@ fn deploy_ftp(dist: &Path, target: &Target) -> bool {
             skipped += 1;
             continue;
         }
+        pending.push((rel.clone(), src.clone(), sum));
+    }
+
+    let outcomes = parallel_map(&pending, jobs, |(rel, src, sum)| {
         let remote = if remote_dir.is_empty() {
             rel.clone()
         } else {
@@ -1173,23 +1291,30 @@ fn deploy_ftp(dist: &Path, target: &Target) -> bool {
             .arg("-T")
             .arg(src)
             .arg(ftp_url(target, &remote));
-        match run_curl(cmd) {
-            Ok(true) => {
-                manifest.record(rel, &sum);
-                uploaded += 1;
-            }
+        let ok = match run_curl(cmd) {
+            Ok(true) => true,
             Ok(false) => {
                 eprintln!("wiki:error: failed to upload {}", rel);
-                failed += 1;
+                false
             }
             Err(err) => {
                 eprintln!("wiki:error: failed to upload {}: {}", rel, err);
-                failed += 1;
+                false
             }
+        };
+        (rel.clone(), sum.clone(), ok)
+    });
+    for (rel, sum, ok) in outcomes {
+        if ok {
+            manifest.record(&rel, &sum);
+            uploaded += 1;
+        } else {
+            failed += 1;
         }
     }
 
-    for rel in manifest.stale(&current) {
+    let stale = manifest.stale(&current);
+    let outcomes = parallel_map(&stale, jobs, |rel| {
         let remote = if remote_dir.is_empty() {
             rel.clone()
         } else {
@@ -1212,13 +1337,25 @@ fn deploy_ftp(dist: &Path, target: &Target) -> bool {
                     target.get("port").to_string()
                 }
             ));
-        match run_curl(cmd) {
-            Ok(true) => {
-                manifest.forget(&rel);
-                removed += 1;
+        let ok = match run_curl(cmd) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("wiki:error: failed to delete {}", rel);
+                false
             }
-            Ok(false) => eprintln!("wiki:error: failed to delete {}", rel),
-            Err(err) => eprintln!("wiki:error: failed to delete {}: {}", rel, err),
+            Err(err) => {
+                eprintln!("wiki:error: failed to delete {}: {}", rel, err);
+                false
+            }
+        };
+        (rel.clone(), ok)
+    });
+    for (rel, ok) in outcomes {
+        if ok {
+            manifest.forget(&rel);
+            removed += 1;
+        } else {
+            failed += 1;
         }
     }
     manifest.save();
@@ -1329,5 +1466,14 @@ mod tests {
     fn uri_encoding_keeps_slashes_for_keys() {
         assert_eq!(uri_encode("a b/c.css", true), "a%20b/c.css");
         assert_eq!(uri_encode("a b", false), "a%20b");
+    }
+
+    #[test]
+    fn parallel_map_transfers_every_item() {
+        let items: Vec<usize> = (0..50).collect();
+        let mut out = parallel_map(&items, 4, |n| n * 2);
+        out.sort();
+        assert_eq!(out, (0..50).map(|n| n * 2).collect::<Vec<_>>());
+        assert!(parallel_map::<usize, usize, _>(&[], 4, |n| *n).is_empty());
     }
 }
