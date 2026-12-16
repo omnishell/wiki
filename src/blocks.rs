@@ -71,6 +71,18 @@ pub fn dispatch_nested_block(
     }
 }
 
+fn strip_field_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("::") {
+        let rest = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('\t'))
+            .unwrap_or(rest);
+        return rest;
+    }
+    line
+}
+
 fn parse_kv_buffer(buffer: &[String], track_nesting: bool) -> (Vec<String>, HashMap<String, String>) {
     let mut keys: Vec<String> = Vec::new();
     let mut vals: HashMap<String, String> = HashMap::new();
@@ -130,7 +142,7 @@ fn parse_kv_buffer(buffer: &[String], track_nesting: bool) -> (Vec<String>, Hash
 
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
 
@@ -375,10 +387,15 @@ pub fn render_block_core(state: &mut RenderState, bname: &str, buffer: &[String]
             // Even when wrapped in <u>...</u> or context span, parse inline refs/tex if needed
         }
 
+        let multiline_class = if orig_v.contains('\n') {
+            " field-multiline"
+        } else {
+            ""
+        };
         let _ = write!(
             html_out,
-            "        <field id=\"field-{}-{}-{}\" class=\"field-{}-{}\">\n            <prefix id=\"prefix-{}-{}-{}\" class=\"prefix-{}-{}\">{}: </prefix><div id=\"text-{}-{}-{}\" class=\"text-prefix-{}-{}\">{}</div>\n        </field>\n",
-            bname, dk, anchor_id_slug, bname, dk,
+            "        <field id=\"field-{}-{}-{}\" class=\"field-{}-{}{}\">\n            <prefix id=\"prefix-{}-{}-{}\" class=\"prefix-{}-{}\">{}: </prefix><div id=\"text-{}-{}-{}\" class=\"text-prefix-{}-{}\">{}</div>\n        </field>\n",
+            bname, dk, anchor_id_slug, bname, dk, multiline_class,
             bname, dk, anchor_id_slug, bname, dk, dk,
             bname, dk, anchor_id_slug, bname, dk, dv
         );
@@ -1076,7 +1093,7 @@ pub fn render_block_quote(state: &mut RenderState, buffer: &[String]) -> String 
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         } else {
             if !q_text.is_empty() {
                 q_text.push('\n');
@@ -1299,7 +1316,7 @@ fn collect_block_props(buffer: &[String]) -> Vec<(String, String)> {
         if !matched {
             if current_key.is_some() {
                 current_val.push('\n');
-                current_val.push_str(line);
+                current_val.push_str(strip_field_prefix(line));
             }
         }
     }
@@ -1378,7 +1395,7 @@ fn collect_form_parts(buffer: &[String]) -> (Vec<(String, String)>, Vec<FormChil
         if !matched {
             if current_key.is_some() {
                 current_val.push('\n');
-                current_val.push_str(line);
+                current_val.push_str(strip_field_prefix(line));
             }
         }
     }
@@ -1748,7 +1765,7 @@ pub fn render_block_buttons(_state: &mut RenderState, buffer: &[String]) -> Stri
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {
@@ -1890,7 +1907,7 @@ pub fn render_block_card(state: &mut RenderState, buffer: &[String]) -> String {
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {
@@ -2132,7 +2149,7 @@ pub fn render_block_text(state: &mut RenderState, buffer: &[String]) -> String {
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {
@@ -2283,7 +2300,7 @@ pub fn render_block_row(state: &mut RenderState, buffer: &[String]) -> String {
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {
@@ -2478,7 +2495,7 @@ pub fn render_block_carousel(state: &mut RenderState, buffer: &[String]) -> Stri
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {
@@ -2659,7 +2676,7 @@ pub fn render_block_grid(state: &mut RenderState, buffer: &[String]) -> String {
         }
         if !current_key.is_empty() {
             current_val.push('\n');
-            current_val.push_str(b_line);
+            current_val.push_str(strip_field_prefix(b_line));
         }
     }
     if !current_key.is_empty() {

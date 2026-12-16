@@ -448,6 +448,7 @@ pub fn parse_block_field(state: &mut RenderState, raw: &str, inherited_ctx: &str
         && !trimmed_field.contains("$$")
         && !trimmed_field.contains("block.tex")
         && !trimmed_field.contains("block.code")
+        && !trimmed_field.contains("block.pre")
         && !trimmed_field.contains("block.diagram")
         && !trimmed_field.contains("block.table")
         && parse_list_marker(trimmed_field).is_none()
@@ -571,6 +572,14 @@ pub fn parse_block_field(state: &mut RenderState, raw: &str, inherited_ctx: &str
                     }
                     in_inner = 3;
                     tex_lines.clear();
+                    continue;
+                } else if inner_b == "block.pre" {
+                    close_all_lists(&mut out, &mut list_indents, &mut list_types);
+                    while out.ends_with('\n') {
+                        out.pop();
+                    }
+                    in_inner = 7;
+                    inner_block_lines.clear();
                     continue;
                 } else if let Some(args) = inner_b.strip_prefix("block.code") {
                     if args.is_empty() || args.starts_with(char::is_whitespace) {
@@ -824,6 +833,25 @@ pub fn parse_block_field(state: &mut RenderState, raw: &str, inherited_ctx: &str
                 in_inner = 0;
                 let tbl_html = render_block_table(state, &inner_block_lines);
                 out.push_str(tbl_html.trim_end_matches('\n'));
+                after_block = true;
+            } else {
+                inner_block_lines.push(body.to_string());
+            }
+        } else if in_inner == 7 {
+            let mut body = orig_l.as_str();
+            let lt = orig_l.trim_start();
+            if let Some(after) = lt.strip_prefix("::") {
+                body = after
+                    .strip_prefix(' ')
+                    .or_else(|| after.strip_prefix('\t'))
+                    .unwrap_or(after);
+            }
+            let rt = body.trim();
+            if rt.starts_with("{{") && rt.ends_with("}}") && rt[2..rt.len() - 2].trim() == "block.end"
+            {
+                in_inner = 0;
+                let pre_html = dispatch_block(state, "pre", &inner_block_lines);
+                out.push_str(pre_html.trim_end_matches('\n'));
                 after_block = true;
             } else {
                 inner_block_lines.push(body.to_string());
@@ -1435,12 +1463,33 @@ fn match_global_req(actual: &str, req_str: &str) -> bool {
     }
 }
 
+fn truncate_list_label(text: &str, split_at: &str, max_chars: usize) -> String {
+    let mut out = text;
+    if !split_at.is_empty() {
+        if let Some(idx) = out.find(split_at) {
+            out = &out[..idx];
+        }
+    }
+    let mut cleaned = out.trim_end().to_string();
+    if max_chars > 0 {
+        let chars: Vec<char> = cleaned.chars().collect();
+        if chars.len() > max_chars {
+            cleaned = chars[..max_chars].iter().collect::<String>();
+            cleaned = cleaned.trim_end().to_string();
+            cleaned.push_str("...");
+        }
+    }
+    cleaned
+}
+
 pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String {
     let mut l_root = current_dir.to_string();
     let mut l_pattern = "*".to_string();
     let mut l_page_label = "title".to_string();
     let mut l_exclude = String::new();
     let mut l_depth = 0usize;
+    let mut l_split_at = String::new();
+    let mut l_max_chars = 0usize;
     let mut l_globals: HashMap<String, String> = HashMap::new();
 
     for (key, val) in parse_kv_args(args) {
@@ -1450,6 +1499,8 @@ pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String
             "page_label" => l_page_label = val,
             "exclude" => l_exclude = val,
             "depth" => l_depth = val.parse::<usize>().unwrap_or(0),
+            "split_at" => l_split_at = val,
+            "max_chars" => l_max_chars = val.parse::<usize>().unwrap_or(0),
             other => {
                 let gk = other.strip_prefix("globals.").unwrap_or(other);
                 l_globals.insert(gk.to_string(), val);
@@ -1602,6 +1653,7 @@ pub fn listing_pages(ctx: &WikiContext, current_dir: &str, args: &str) -> String
                 };
             }
 
+            let disp_name = truncate_list_label(&disp_name, &l_split_at, l_max_chars);
             matching_slugs.push(rel_slug.clone());
             file_disp_names.insert(rel_slug.clone(), disp_name);
             file_weights.insert(rel_slug, pm.weight.clone());
@@ -2040,6 +2092,8 @@ pub fn listing_blocks(ctx: &WikiContext, current_file: &Path, b_type: &str, args
     let mut l_page = String::new();
     let mut l_exclude = String::new();
     let mut l_context = false;
+    let mut l_split_at = String::new();
+    let mut l_max_chars = 0usize;
 
     if !args.is_empty() && !args.contains('=') {
         l_page = args.trim().to_string();
@@ -2051,6 +2105,8 @@ pub fn listing_blocks(ctx: &WikiContext, current_file: &Path, b_type: &str, args
                 "page" => l_page = v,
                 "exclude" => l_exclude = v,
                 "context" => l_context = v.eq_ignore_ascii_case("true"),
+                "split_at" => l_split_at = v,
+                "max_chars" => l_max_chars = v.parse::<usize>().unwrap_or(0),
                 _ => {}
             }
         }
@@ -2067,6 +2123,8 @@ pub fn listing_blocks(ctx: &WikiContext, current_file: &Path, b_type: &str, args
         args,
         &files,
         l_context,
+        &l_split_at,
+        l_max_chars,
         use_current,
         grouped,
     )
@@ -2097,6 +2155,8 @@ fn listing_blocks_cached(
     args: &str,
     files: &[(PathBuf, String, String)],
     l_context: bool,
+    split_at: &str,
+    max_chars: usize,
     use_current: bool,
     grouped: bool,
 ) -> String {
@@ -2123,7 +2183,7 @@ fn listing_blocks_cached(
             let Ok(text) = fs::read_to_string(tf) else {
                 continue;
             };
-            let items = scan_blocks_in_file(&text, b_type, singular, t_url, l_context);
+            let items = scan_blocks_in_file(&text, b_type, singular, t_url, l_context, split_at, max_chars);
             if items.is_empty() {
                 let _ = write_text_atomic(&cache_count, "0\n");
                 let _ = write_text_atomic(&cache_items, "");
@@ -2365,7 +2425,7 @@ fn listing_blocks_id(
     use_current: bool,
 ) -> u64 {
     let mut buf = String::with_capacity(128);
-    buf.push_str("list-v1\x1f");
+    buf.push_str("list-v2\x1f");
     buf.push_str(b_type);
     buf.push('\x1f');
     buf.push_str(args);
@@ -2401,7 +2461,7 @@ fn list_file_hash(ctx: &WikiContext, path: &Path) -> u64 {
 fn list_chunk_key(file_hash: u64, t_url: &str, b_type: &str, l_context: bool) -> u64 {
     fnv1a_hash(
         format!(
-            "list-v1\x1f{:016x}\x1f{}\x1f{}\x1f{}",
+            "list-v2\x1f{:016x}\x1f{}\x1f{}\x1f{}",
             file_hash, t_url, b_type, l_context
         )
         .as_bytes(),
@@ -2444,6 +2504,8 @@ fn scan_blocks_in_file(
     singular: &str,
     t_url: &str,
     l_context: bool,
+    split_at: &str,
+    max_chars: usize,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_block = String::new();
@@ -2535,14 +2597,20 @@ fn scan_blocks_in_file(
                         } else {
                             caption
                         };
+                        let cap_txt = truncate_list_label(&cap_txt, split_at, max_chars);
                         out.push(format!(
                             "<li class=\"list-block-{}-li\"><a href=\"{}#table-{}\">{}</a></li>",
                             singular, t_url, item_count_table, cap_txt
                         ));
                     } else if in_block == "diagram" {
+                        let diag_txt = truncate_list_label(
+                            &format!("Diagram {}", item_count_diagram),
+                            split_at,
+                            max_chars,
+                        );
                         out.push(format!(
-                            "<li class=\"list-block-{}-li\"><a href=\"{}#diagram-{}\">Diagram {}</a></li>",
-                            singular, t_url, item_count_diagram, item_count_diagram
+                            "<li class=\"list-block-{}-li\"><a href=\"{}#diagram-{}\">{}</a></li>",
+                            singular, t_url, item_count_diagram, diag_txt
                         ));
                     } else {
                         let pre_ctx = if !b_context.is_empty() && l_context {
@@ -2573,6 +2641,7 @@ fn scan_blocks_in_file(
                         if link_txt.is_empty() {
                             link_txt = anc_id.clone();
                         }
+                        let link_txt = truncate_list_label(&link_txt, split_at, max_chars);
                         out.push(format!(
                             "<li class=\"list-block-{}-li\">{}<a href=\"{}#{}\">{}</a></li>",
                             singular, pre_ctx, t_url, anc_id, link_txt

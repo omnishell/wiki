@@ -30,6 +30,7 @@ field {
 field:has(ul),
 field:has(ol),
 field:has(pre),
+field.field-multiline,
 field:has(.block-diagram-container),
 field:has(.diagram-container) {
     flex-direction: column;
@@ -38,6 +39,7 @@ field:has(.diagram-container) {
 field:has(ul) prefix,
 field:has(ol) prefix,
 field:has(pre) prefix,
+field.field-multiline prefix,
 field:has(.block-diagram-container) prefix,
 field:has(.diagram-container) prefix {
     margin-bottom: 5px;
@@ -68,6 +70,7 @@ field:not(:first-child)::before {
 field:not(:first-child):has(ul)::before,
 field:not(:first-child):has(ol)::before,
 field:not(:first-child):has(pre)::before,
+field:not(:first-child).field-multiline::before,
 field:not(:first-child):has(.block-diagram-container)::before,
 field:not(:first-child):has(.diagram-container)::before {
     top: 0.8em;
@@ -89,6 +92,7 @@ field:last-child::after {
 field:last-child:has(ul)::after,
 field:last-child:has(ol)::after,
 field:last-child:has(pre)::after,
+field:last-child.field-multiline::after,
 field:last-child:has(.block-diagram-container)::after,
 field:last-child:has(.diagram-container)::after {
     bottom: calc(100% - 0.8em - var(--thickness));

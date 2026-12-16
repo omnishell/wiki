@@ -591,7 +591,7 @@ Query pages or blocks across the wiki:
 
 `list.pages` and `count.pages` accept `root`, `pattern` (filename glob), `depth`, `exclude`, and arbitrary `globals.<key>=<glob>` filters. `list.pages` additionally accepts `page_label=title|name|weight|globals.<key>`.
 
-`list.block.<type>` and `count.block.<type>` accept `root`, `depth`, `page` (a page slug), and `exclude`; `list.block.<type>` also accepts `context=true` to prefix entries with their definition context. The page-scoped forms `{{ list.<type>:<page_slug> }}` and `{{ count.<type>:<page_slug> }}` are also supported.
+`list.block.<type>` and `count.block.<type>` accept `root`, `depth`, `page` (a page slug), and `exclude`; `list.block.<type>` also accepts `context=true` to prefix entries with their definition context. `list.pages` and `list.block.<type>` accept `split_at="<text>"` and `max_chars="<n>"` to shorten entry labels, stopping at the first occurrence of `split_at` or after `max_chars` characters (appending `...` when truncated by `max_chars`). The page-scoped forms `{{ list.<type>:<page_slug> }}` and `{{ count.<type>:<page_slug> }}` are also supported.
 
 ### Layout Templates, Partials & Includes
 
